@@ -102,6 +102,15 @@ and symlink parents inside the repository's worktree root are refused; nothing
 is deleted or force-repaired. Repeating a successful create fails on the occupied
 slot. `brief` owns its separate resume behavior.
 
+A large repository's fresh checkout spends its time creating files, which Git
+does one at a time by default, so creation writes the checkout with several
+processes unless Git's configuration sets `checkout.workers`; a configured
+value wins, and `checkout.workers = 1` restores one process. The default is
+creation's own rather than a Git config setting, so no other checkout, switch
+or reset in the repository changes (`parallelCheckout` in
+`internal/worktree/create.go`, held by
+`TestCreateChecksOutInParallelUnlessConfigured`).
+
 Seeding copies ignored basename matches from the main checkout, preserving
 permissions and symlinks. Entire ignored directories are considered as single
 entries, so the default patterns do not scan dependency trees. Tracked target
