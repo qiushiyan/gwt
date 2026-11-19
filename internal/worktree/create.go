@@ -166,7 +166,7 @@ func (r *Repo) Create(ctx context.Context, o CreateOptions) (Result, error) {
 	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
 		return Result{}, err
 	}
-	if _, err := git(ctx, r.dir, args...); err != nil {
+	if _, err := git(ctx, r.dir, append(r.parallelCheckout(ctx), args...)...); err != nil {
 		return Result{}, err
 	}
 	// Seeding is best-effort after creation. Report the existing worktree even
@@ -181,6 +181,26 @@ func (r *Repo) Create(ctx context.Context, o CreateOptions) (Result, error) {
 		fmt.Fprintf(r.stderr, "gwt: copied %d item(s) from main\n", result.Copied)
 	}
 	return result, nil
+}
+
+// checkoutWorkers is how many processes write a new checkout when Git's
+// configuration names no number. A fresh checkout of a large repository spends
+// its time creating files, and Git writes them one at a time by default: eight
+// workers took planlab's 55k-file checkout from about 7s to about 5s on a
+// loaded laptop, where its full core count did no better.
+const checkoutWorkers = "8"
+
+// parallelCheckout is the Git option that writes the new checkout with
+// checkoutWorkers processes, or nothing when checkout.workers is set anywhere
+// Git reads it: a deliberate setting, such as 1 while diagnosing a checkout,
+// wins over this default. Git checks out a tree below
+// checkout.thresholdForParallelism (100 files) in one process regardless.
+func (r *Repo) parallelCheckout(ctx context.Context) []string {
+	set, err := git(ctx, r.dir, "config", "--default", "", "--get", "checkout.workers")
+	if err != nil || set != "" {
+		return nil
+	}
+	return []string{"-c", "checkout.workers=" + checkoutWorkers}
 }
 
 func freeSlot(dest string) error {

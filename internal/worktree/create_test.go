@@ -2,6 +2,7 @@ package worktree
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -354,5 +355,42 @@ func TestLinkedCreationUsesCallerHeadAndMainPrerequisites(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(result.Path, ".env"))
 	if err != nil || string(data) != "main prerequisite" {
 		t.Fatalf("main seeding: %q %v", data, err)
+	}
+}
+
+// The checkout's worker count as Git applied it, read from Git's own trace:
+// gwt supplies eight when nothing names a number, and a configured value wins.
+func TestCreateChecksOutInParallelUnlessConfigured(t *testing.T) {
+	for name, c := range map[string]struct {
+		configured string
+		want       string // scope=value of every checkout.workers Git applied
+	}{
+		"unset takes eight":     {"", "command=8"},
+		"a configured one wins": {"1", "local=1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			if c.configured != "" {
+				f.mustGit(f.dir, "config", "checkout.workers", c.configured)
+			}
+			trace := filepath.Join(f.home, "trace2.json")
+			t.Setenv("GIT_TRACE2_EVENT", trace)
+			t.Setenv("GIT_TRACE2_CONFIG_PARAMS", "checkout.workers")
+			f.create(CreateOptions{Branch: "topic"})
+			data, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			applied := map[string]bool{}
+			for line := range strings.Lines(string(data)) {
+				var e struct{ Event, Param, Scope, Value string }
+				if json.Unmarshal([]byte(line), &e) == nil && e.Event == "def_param" && e.Param == "checkout.workers" {
+					applied[e.Scope+"="+e.Value] = true
+				}
+			}
+			if len(applied) != 1 || !applied[c.want] {
+				t.Fatalf("checkout.workers as Git applied it: %v, want only %s", applied, c.want)
+			}
+		})
 	}
 }
