@@ -9,7 +9,8 @@ they share. `README.md` owns the design; read it before changing behaviour.
 - One maintainer's tool: commit on `main`, push at milestones, and keep
   changes proportional to demonstrated failures or requested features.
   Dependencies: the standard library, clikit and Kong, plus BurntSushi/toml
-  for the config files and x/term for the terminal check.
+  for the config files, x/term for the terminal check, and x/sys for the
+  clone path's macOS calls.
 - **Contracts other repositories depend on:** `create`'s path line or JSON
   (popup, rex-worktree, the worktree mod, brief); `resolve`'s line and
   `path` (brief, the worktree mod); `list --json` and `trunk --fetch --json` (popup,
@@ -37,10 +38,19 @@ they share. `README.md` owns the design; read it before changing behaviour.
   merged and remove. Held by `TestRemoveProtectsWorktrees`,
   `TestRemoveRecognizesMergeStyles` and `TestRemoveVerdictIgnoresCaller`.
 - **Nothing irreversible without a recovery ref.** A removal keeps a ref under
-  `refs/wt-trash/` before it discards work, rereads the commit and the dirt just
-  before acting, and deletes a branch only from the commit it judged. Held by
-  `TestRemoveDiscardDirtySnapshots`, `TestRemoveUnmergedRequiresForce` and
-  `TestRemoveKeepsATipThatMovedAfterTheRecheck`.
+  `refs/wt-trash/` before it discards work. Just before acting it rereads the
+  commit and the dirt, hashing the edits Git's stat check misses, and it
+  deletes a branch only from the commit it judged. Held by
+  `TestRemoveDiscardDirtySnapshots`, `TestRemoveUnmergedRequiresForce`,
+  `TestRemoveKeepsATipThatMovedAfterTheRecheck` and
+  `TestRemoveSeesAnEditInTheSecondGitRecorded`.
+- **A cloned checkout is plain creation's.** On APFS, creation in a large
+  repository clones an existing checkout's files (`internal/worktree/cow.go`;
+  README § Cloned checkouts gives the promise and the differences it
+  allows). Git's own checkout runs last and decides success, and whether
+  to clone is settled before anything is registered. Held by
+  `internal/worktree/cow_test.go`: each test compares with a plain creation
+  and reads APFS's private size.
 - Tests never touch live state: real worktrees under `~/dev`,
   `~/.config/gwt/config.toml`, global Git config, the clipboard and real
   remotes. `newWorld` (`cmd/gwt/world_test.go`) and `setup`

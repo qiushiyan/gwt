@@ -7,7 +7,8 @@ the CLI owns the placement policy.
 
 ## Install and use
 
-Requires Go 1.27+, Git 2.38+, and `cp` on macOS or Linux.
+Requires Go 1.27+, Git 2.38+ (2.40+ for cloned checkouts), and `cp` on macOS or
+Linux.
 
 ```sh
 make check
@@ -120,6 +121,49 @@ warning after successful creation: the path is still returned, and JSON includes
 `--no-copy` to disable seeding for one invocation. Keep configured globs
 specific because a matching directory is copied whole.
 
+## Cloned checkouts
+
+On APFS, creation in a large repository clones an existing checkout's files
+instead of having Git write them, so the new worktree shares disk blocks with
+that checkout until either side writes. On planlab's 62,000-file checkout this
+took a worktree at the same commit from 1.48 GB of its own to none, and one 200
+commits back to 116 MB, in about plain creation's time. Below `cloneMinFiles`
+entries in the main checkout's index, and off macOS, creation is plain
+`git worktree add`: there Git is as quick and little disk is at stake. Cloning
+a whole checkout, index included, as `git cow` does, was rejected: it trusts the
+source's stat cache and carries its dirt.
+
+The promise is that a cloned worktree is what plain creation makes of the same
+commit, in bytes, modes, flags and extended attributes, and that creation
+succeeds, fails and runs hooks where plain creation does. Each test in
+`internal/worktree/cow_test.go` compares a cloned worktree with a plain one
+and reads APFS's private size to show the clones survived. Its exceptions are
+deliberate: a clone keeps its source's modification time and macOS's
+provenance mark, and post-checkout sees the new worktree's `GIT_DIR`, which
+`git worktree add` unsets for it.
+
+Git's own checkout keeps the promise. gwt registers the worktree locked, as
+Git does, and clones into it. It writes an index that vouches only for clones
+it hashed against the target's blobs, plus Git LFS files cloned from the local
+object store. Then it runs the `reset --hard` that `git worktree add` runs
+itself. Git rewrites everything else, and its result alone decides success. A
+failure removes that worktree and keeps the branch, as plain creation does.
+Where a clone cannot be proven equal, gwt does not clone. That covers
+configuration that renders bytes or writes the index differently, and any
+smudge filter but Git LFS's own, which Git would run with the clones already
+beside it. The decision (`cloneSetup` and `gitConfig.refusal` in
+`internal/worktree/cow.go`) is made before anything is registered, so a refused
+creation is plain. When the new worktree reads other configuration than the
+caller, or cloning fails partway, Git writes the whole checkout and gwt warns.
+
+The source is the caller's linked worktree when it is at the target commit,
+else the main checkout. Its untracked and ignored paths are never cloned, and
+its index is never trusted. Apple's Git compares ctime in whole seconds, so
+creation returns only after the second in which the newest vouched clone
+changed: up to a second's wait, which keeps an edit made right after from
+looking clean. `du` counts shared blocks in full: removing a cloned worktree
+frees only what diverged.
+
 ## Listing and merge verdicts
 
 ```sh
@@ -191,7 +235,13 @@ deleted alone when it has none. Several targets form one batch.
 `list`'s `removable` also applies: main, current, locked, a checkout holding
 another worktree, and dirt. Dirt is uncommitted or untracked files, edits
 hidden by assume-unchanged or skip-worktree flags, or a status that cannot be
-read. Without `--force`, a branch that removal deletes must be merged into the
+read. It also includes edits that keep a file's size and restore its mtime,
+which a stat comparison can miss. Status compares every stat field whatever the
+repository configures. Before removing anything, removal also hashes each file
+whose ctime moved while its mtime second and size did not, since Apple's Git
+compares ctime in whole seconds (`TestRemoveSeesAnEditInTheSecondGitRecorded`).
+`list` skips that hashing, which costs an lstat of every file in every
+checkout, so for such an edit removal refuses what `list` calls removable. Without `--force`, a branch that removal deletes must be merged into the
 trunk by the verdict above; removal refreshes a stale remote trunk first, so a
 PR squash-merged on GitHub minutes ago counts. `--keep-branch` removes only the
 checkout. `--expect-head` refuses unless the single target is still at that
@@ -286,7 +336,7 @@ filesystem, and testing support this tool needs. Rust's ownership model would
 add little to a short-lived CLI whose work is mostly performed by Git. gwt
 invokes Git directly rather than carrying a second Git implementation; beyond the
 standard library it uses clikit and Kong for the command line, a TOML decoder,
-and x/term's terminal check.
+x/term's terminal check, and x/sys for the macOS calls cloning makes.
 
 `cmd/gwt` owns arguments, confirmation, output, and the clipboard copy: each
 command is a Kong struct whose `Run` makes one call into `internal/worktree`.
@@ -299,7 +349,8 @@ carry the parse on to a later command name, which would turn `gwt -n remove x`
 from creating the branch `remove` into removing `x`.
 
 `internal/worktree` owns resolution, creation, seeding, listing, and removal,
-with the merge verdict in `verdict.go` alone; `internal/config` owns layered
+with the merge verdict in `verdict.go` alone and creation's checkout, cloned or
+plain, in `cow.go`; `internal/config` owns layered
 configuration and validation.
 
 `make check` runs vet, `go fix -diff` (Go 1.27's modernizers must leave nothing
