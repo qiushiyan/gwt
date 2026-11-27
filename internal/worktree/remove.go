@@ -382,19 +382,27 @@ func (r *Repo) removeEmptyParents(path string) {
 // in a new session: it outlives the caller and the hangup a closing tmux popup
 // sends its process group. Batches younger than trashGrace may still belong to
 // another run, so they are left to it.
+//
+// An older batch can still be under its own run's deletion, since a large
+// checkout takes longer than trashGrace to delete. When two rm processes
+// delete one tree, the later one can stop silently with status 0 and skip its
+// remaining operands, so each batch gets its own rm, this run's first: a
+// collision costs only the batch it happened on, which a later sweep retries.
 func sweep(trash, batch string) {
 	entries, _ := os.ReadDir(trash)
 	var doomed []string
 	for _, e := range entries {
 		info, err := e.Info()
-		if e.Name() == batch || (err == nil && time.Since(info.ModTime()) > trashGrace) {
+		if e.Name() == batch {
+			doomed = append([]string{filepath.Join(trash, e.Name())}, doomed...)
+		} else if err == nil && time.Since(info.ModTime()) > trashGrace {
 			doomed = append(doomed, filepath.Join(trash, e.Name()))
 		}
 	}
 	if len(doomed) == 0 {
 		return
 	}
-	cmd := exec.Command("rm", append([]string{"-rf", "--"}, doomed...)...)
+	cmd := exec.Command("/bin/sh", append([]string{"-c", `for d do rm -rf -- "$d"; done`, "sh"}, doomed...)...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if cmd.Start() == nil {
 		cmd.Process.Release()

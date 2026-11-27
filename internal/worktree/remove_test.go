@@ -379,6 +379,38 @@ func TestRemoveSweepsTrash(t *testing.T) {
 	}
 }
 
+// A batch older than the grace can still be under its own run's rm. When a
+// second rm deletes the same tree it can stop silently, status 0, leaving the
+// operands after it; the stub rm does that on the busy batch. This run's
+// checkout must go regardless: on 2026-11-27 37 removals two minutes apart
+// left 15 batches, 91 GiB, until an unrelated removal swept them.
+func TestRemoveSweepSurvivesACollidingDeletion(t *testing.T) {
+	f := setup(t)
+	trash := filepath.Join(f.home, "dev", ".worktrees", ".trash")
+	busy := filepath.Join(trash, "1.1")
+	write(t, filepath.Join(busy, "1", "file"), "x", 0644)
+	hour := time.Now().Add(-time.Hour)
+	os.Chtimes(busy, hour, hour)
+	f.create(CreateOptions{Branch: "collides"})
+	bin := t.TempDir()
+	write(t, filepath.Join(bin, "rm"), "#!/bin/sh\nfor a do case $a in */.trash/1.1) exit 0;; esac; done\nexec /bin/rm \"$@\"\n", 0755)
+	t.Setenv("PATH", bin+string(filepath.ListSeparator)+os.Getenv("PATH"))
+	if _, err := remove1(f.r, "collides", RemoveOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		entries, _ := os.ReadDir(trash)
+		if len(entries) == 1 && entries[0].Name() == "1.1" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("trash after sweep: %v, want only the busy batch 1.1", entries)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
 func TestRemoveUsesRegistrationAfterRootChange(t *testing.T) {
 	f := setup(t)
 	x := f.create(CreateOptions{Branch: "old-root"})
