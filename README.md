@@ -223,8 +223,10 @@ list shows it:
 instant on one filesystem however large its dependency trees, then
 unregistered. Its now-empty parent directories under the repository's root are
 removed without scanning siblings. A process in its own session deletes the
-batch, plus any batch older than two minutes a killed run left, so the caller
-returns at once and a closing tmux popup's hangup cannot stop the deletion.
+batch, then each batch older than two minutes, one deletion apiece, so the
+caller returns at once and a closing tmux popup's hangup cannot stop it. An
+older batch can still be mid-deletion by its own run, and concurrent deletions
+of one tree can stop silently: a batch they collide on waits for a later sweep.
 Ignored files, including seeded prerequisites, go with the checkout; the
 clean-worktrees skill archives them first when they matter.
 
