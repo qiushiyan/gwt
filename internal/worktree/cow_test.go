@@ -4,7 +4,9 @@ package worktree
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -14,18 +16,18 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
 // The clone path's one promise: a worktree equals what plain creation makes
 // of the same commit, in bytes, modes, flags and extended attributes, and
-// creation succeeds or fails where plain creation does. Each test builds a
-// main checkout in the shape that once broke it and compares the clone-made
-// worktree with a plain one.
+// creation succeeds, fails and runs hooks where plain creation does. Each
+// test builds a main checkout in the shape that once broke it and compares
+// the clone-made worktree with a plain one; where cloning is meant to run,
+// it also checks that a large file really shares its blocks.
 
-// The clone path is macOS's (this file builds only there); a volume that
-// cannot clone, such as a temporary directory elsewhere, skips.
 func needClones(t *testing.T) {
 	t.Helper()
 	if !cloneSupported {
@@ -35,6 +37,14 @@ func needClones(t *testing.T) {
 	saved := cloneMinFiles
 	cloneMinFiles = 0
 	t.Cleanup(func() { cloneMinFiles = saved })
+}
+
+// cloning has creation take the clone path at any size, or never.
+func (f *fixture) cloning(on bool) {
+	cloneMinFiles = math.MaxInt
+	if on {
+		cloneMinFiles = 0
+	}
 }
 
 // plainAndCloned creates the branch twice from base, once plainly and once
@@ -48,11 +58,42 @@ func (f *fixture) plainAndCloned(branch, base string) (plain, cloned string) {
 	return plain, cloned
 }
 
-// cloning has creation take the clone path at any size, or never.
-func (f *fixture) cloning(on bool) {
-	cloneMinFiles = math.MaxInt
-	if on {
-		cloneMinFiles = 0
+func (f *fixture) traced() {
+	f.t.Helper()
+	cloneTrace = &f.log
+	f.t.Cleanup(func() { cloneTrace = nil })
+}
+
+func (f *fixture) cloned() bool { return strings.Contains(f.log.String(), "gwt: cow: clone ") }
+
+// privateSize is how many bytes of path's data no clone shares (APFS's
+// ATTR_CMNEXT_PRIVATESIZE).
+func privateSize(t *testing.T, path string) int64 {
+	t.Helper()
+	attrs := unix.Attrlist{Bitmapcount: unix.ATTR_BIT_MAP_COUNT, Commonattr: unix.ATTR_CMN_RETURNED_ATTRS, Forkattr: 0x8}
+	p, err := unix.BytePtrFromString(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf [64]byte
+	_, _, errno := unix.Syscall6(unix.SYS_GETATTRLIST, uintptr(unsafe.Pointer(p)), uintptr(unsafe.Pointer(&attrs)),
+		uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)), uintptr(unix.FSOPT_NOFOLLOW|unix.FSOPT_ATTR_CMN_EXTENDED), 0)
+	if errno != 0 || binary.NativeEndian.Uint32(buf[20:24])&0x8 == 0 {
+		t.Fatalf("getattrlist %s: %v", path, errno)
+	}
+	return int64(binary.NativeEndian.Uint64(buf[24:32]))
+}
+
+// shares checks the clone-made worktree's copy of rel shares every block,
+// where plain creation's owns its own: the clone path ran and its clones
+// survived Git's checkout.
+func (f *fixture) shares(plain, cloned, rel string) {
+	f.t.Helper()
+	if n := privateSize(f.t, filepath.Join(cloned, rel)); n != 0 {
+		f.t.Errorf("%s: %d private bytes in the clone-made worktree, want 0\n%s", rel, n, f.log.String())
+	}
+	if plain != "" && privateSize(f.t, filepath.Join(plain, rel)) == 0 {
+		f.t.Errorf("%s: plain creation's copy shares its blocks; the check proves nothing", rel)
 	}
 }
 
@@ -74,24 +115,40 @@ func shape(t *testing.T, dir string) map[string]string {
 		if err := unix.Lstat(path, &st); err != nil {
 			return err
 		}
-		names, _ := xattrs(path)
+		names, err := xattrs(path)
+		if err != nil {
+			return err
+		}
+		slices.Sort(names)
 		var attrs []string
 		for _, n := range names {
 			if n == provenance {
-				attrs = append(attrs, n) // its value is the writing process's
+				attrs = append(attrs, n)
 				continue
 			}
-			buf := make([]byte, 1024)
-			k, _ := unix.Lgetxattr(path, n, buf)
-			attrs = append(attrs, n+"="+hex.EncodeToString(buf[:max(k, 0)]))
+			size, err := unix.Lgetxattr(path, n, nil)
+			if err != nil {
+				return err
+			}
+			buf := make([]byte, size)
+			if _, err := unix.Lgetxattr(path, n, buf); err != nil {
+				return err
+			}
+			attrs = append(attrs, n+"="+hex.EncodeToString(buf))
 		}
 		desc := fmt.Sprintf("%v flags=%x %v", info.Mode(), fileFlags(&st), attrs)
 		switch {
 		case info.Mode()&os.ModeSymlink != 0:
-			target, _ := os.Readlink(path)
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
 			desc += " -> " + target
 		case info.Mode().IsRegular():
-			data, _ := os.ReadFile(path)
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
 			desc += fmt.Sprintf(" %q", data)
 		}
 		out[rel] = desc
@@ -124,13 +181,19 @@ func (f *fixture) commitAll(msg string) {
 	f.mustGit(f.dir, "commit", "-qm", msg)
 }
 
+// big is a file large enough that APFS shares its blocks visibly, with no
+// newline, so an end-of-line conversion leaves it as it is.
+var big = strings.Repeat("abcdefgh", 8192)
+
 // fileTree commits enough files under nested directories that whole
-// directories clone, plus an executable and a symlink: 42 regular files.
+// directories clone, a large file, an executable and a symlink: 43 regular
+// files.
 func (f *fixture) fileTree() {
 	f.t.Helper()
 	for i := range 40 {
 		write(f.t, filepath.Join(f.dir, "deep", fmt.Sprintf("d%d", i%4), fmt.Sprintf("f%d.txt", i)), fmt.Sprintf("line %d\nmore\n", i), 0o644)
 	}
+	write(f.t, filepath.Join(f.dir, "deep", "d0", "big.bin"), big, 0o644)
 	write(f.t, filepath.Join(f.dir, "bin", "run"), "#!/bin/sh\necho run\n", 0o755)
 	if err := os.Symlink("run", filepath.Join(f.dir, "bin", "alias")); err != nil {
 		f.t.Fatal(err)
@@ -147,10 +210,27 @@ func (f *fixture) rerender() {
 	f.mustGit(f.dir, "checkout", "-q", "--", "deep")
 }
 
-func (f *fixture) traced() {
+// age gives main's files an hour-old mtime and refreshes its index, so no
+// entry is racily clean, as in a checkout in use.
+func (f *fixture) age() {
 	f.t.Helper()
-	cloneTrace = &f.log
-	f.t.Cleanup(func() { cloneTrace = nil })
+	hour := time.Now().Add(-time.Hour)
+	filepath.Walk(f.dir, func(p string, info os.FileInfo, err error) error {
+		if err == nil && info.Mode().IsRegular() && !strings.Contains(p, "/.git/") {
+			os.Chtimes(p, hour, hour)
+		}
+		return nil
+	})
+	f.mustGit(f.dir, "update-index", "-q", "--refresh")
+}
+
+func (f *fixture) mustRun(name string, args ...string) string {
+	f.t.Helper()
+	out, err := exec.Command(name, args...).CombinedOutput()
+	if err != nil {
+		f.t.Fatalf("%s %v: %v: %s", name, args, err, out)
+	}
+	return string(out)
 }
 
 func TestClonedWorktreeEqualsPlain(t *testing.T) {
@@ -160,11 +240,15 @@ func TestClonedWorktreeEqualsPlain(t *testing.T) {
 	f.traced()
 	plain, cloned := f.plainAndCloned("same", "main")
 	sameShape(t, plain, cloned)
-	if !strings.Contains(f.log.String(), "verify 42 of 42") {
+	f.shares(plain, cloned, "deep/d0/big.bin")
+	if !strings.Contains(f.log.String(), "verify 43 of 43") {
 		t.Fatalf("expected every regular file vouched for:\n%s", f.log.String())
 	}
 	if out := f.mustGit(cloned, "status", "--porcelain"); out != "" {
 		t.Fatalf("status: %q", out)
+	}
+	if strings.Contains(f.mustGit(f.dir, "worktree", "list", "--porcelain"), "locked") {
+		t.Fatal("a created worktree stayed locked")
 	}
 }
 
@@ -182,24 +266,42 @@ func TestClonedWorktreeAtAnotherCommit(t *testing.T) {
 	os.RemoveAll(filepath.Join(f.dir, "deep", "d3"))
 	write(t, filepath.Join(f.dir, "deep", "d3"), "a file now\n", 0o644)
 	f.commitAll("main moves on")
+	f.traced()
 	plain, cloned := f.plainAndCloned("older", target)
 	sameShape(t, plain, cloned)
+	f.shares(plain, cloned, "deep/d0/big.bin")
+	// deep's tree differs between the commits, yet it cloned whole, beside bin.
+	f.planned(2)
 }
 
-// Nothing of the main checkout's own reaches the clone: an unstaged edit, a
-// staged one, an untracked file and an ignored directory.
+// planned checks how many directories creation cloned whole.
+func (f *fixture) planned(dirs int) {
+	f.t.Helper()
+	if want := fmt.Sprintf("gwt: cow: clone %d dirs ", dirs); !strings.Contains(f.log.String(), want) {
+		f.t.Fatalf("want %q:\n%s", want, f.log.String())
+	}
+}
+
+// Nothing of the main checkout's own reaches the clone: unstaged and staged
+// edits of the same length as the committed file (so only the hash tells),
+// an untracked file and an ignored directory.
 func TestClonedWorktreeLeavesMainsDirtBehind(t *testing.T) {
 	needClones(t)
 	f := setup(t)
 	write(t, filepath.Join(f.dir, ".gitignore"), "ignored/\n", 0o644)
 	f.fileTree()
-	write(t, filepath.Join(f.dir, "deep", "d0", "f0.txt"), "unstaged\n", 0o644)
-	write(t, filepath.Join(f.dir, "deep", "d1", "f1.txt"), "staged\n", 0o644)
+	write(t, filepath.Join(f.dir, "deep", "d0", "f0.txt"), "LINE 0\nmore\n", 0o644)
+	write(t, filepath.Join(f.dir, "deep", "d1", "f1.txt"), "LINE 1\nmore\n", 0o644)
 	f.mustGit(f.dir, "add", "deep/d1/f1.txt")
 	write(t, filepath.Join(f.dir, "deep", "d2", "untracked.txt"), "mine\n", 0o644)
 	write(t, filepath.Join(f.dir, "deep", "d3", "ignored", "x"), "mine\n", 0o644)
+	f.traced()
 	plain, cloned := f.plainAndCloned("dirty", "main")
 	sameShape(t, plain, cloned)
+	f.shares(plain, cloned, "deep/d0/big.bin")
+	// Untracked and ignored paths keep their directories from cloning whole;
+	// dirty tracked files do not, since their clones fail the hash.
+	f.planned(3) // bin, deep/d0, deep/d1
 }
 
 // Git writes a file afresh only when its blob changes, so the main checkout can
@@ -209,13 +311,13 @@ func TestClonedWorktreeFollowsTheTargetsAttributes(t *testing.T) {
 	needClones(t)
 	for name, c := range map[string]struct {
 		mainAttrs, targetAttrs, info string
-		dirtyAttrs                   bool
+		dirtyAttrs, ident, shared    bool
 	}{
 		"the target asks for CRLF":               {targetAttrs: "deep/** text eol=crlf\n"},
-		"the target drops CRLF":                  {mainAttrs: "deep/** text eol=crlf\n", targetAttrs: "deep/** text eol=lf\n"},
+		"the target drops CRLF":                  {mainAttrs: "deep/** text eol=crlf\n", targetAttrs: "deep/** text eol=lf\n", shared: true},
 		"info/attributes asks for CRLF":          {info: "deep/** text eol=crlf\n"},
-		"the target adds an ident":               {targetAttrs: "deep/** ident\n"},
-		"main's attributes are unstaged":         {dirtyAttrs: true},
+		"the target adds an ident":               {targetAttrs: "deep/** ident\n", ident: true},
+		"main's attributes are unstaged":         {dirtyAttrs: true, shared: true},
 		"text eol=crlf beats -crlf":              {targetAttrs: "deep/** text eol=crlf -crlf\n"},
 		"crlf=input yields to eol=crlf":          {targetAttrs: "deep/** crlf=input eol=crlf\n"},
 		"eol=crlf alone makes text":              {targetAttrs: "deep/** eol=crlf\n"},
@@ -233,6 +335,10 @@ func TestClonedWorktreeFollowsTheTargetsAttributes(t *testing.T) {
 			if c.mainAttrs != "" {
 				f.rerender()
 			}
+			if c.ident {
+				write(t, filepath.Join(f.dir, "deep", "d1", "f1.txt"), "$Id$\n", 0o644)
+				f.commitAll("an ident keyword")
+			}
 			if c.targetAttrs != "" {
 				// Only the attributes change; the blobs stay as they are.
 				write(t, filepath.Join(f.dir, ".gitattributes"), c.targetAttrs, 0o644)
@@ -246,15 +352,40 @@ func TestClonedWorktreeFollowsTheTargetsAttributes(t *testing.T) {
 			if c.info != "" {
 				write(t, filepath.Join(f.r.common, "info", "attributes"), c.info, 0o644)
 			}
+			f.traced()
 			plain, cloned := f.plainAndCloned("attrs", "main")
 			sameShape(t, plain, cloned)
+			if !f.cloned() {
+				t.Fatalf("did not clone:\n%s", f.log.String())
+			}
+			if c.shared {
+				f.shares(plain, cloned, "deep/d0/big.bin")
+			}
 		})
 	}
 }
 
-// Configuration that turns text into CRLF, ignores ctime, or names a filter
-// driver as check-attr prints a state is not reproduced: those creations
-// check out plainly, and so equal plain creation trivially.
+// check-attr reads the target commit's .gitattributes, not whatever the new
+// checkout holds while it is being filled (a clone of the source's).
+func TestClassifyReadsTheTargetsAttributes(t *testing.T) {
+	f := setup(t)
+	write(t, filepath.Join(f.dir, ".gitattributes"), "*.txt eol=crlf\n", 0o644)
+	write(t, filepath.Join(f.dir, "a.txt"), "a\n", 0o644)
+	f.commitAll("attributes")
+	// Both the file and the index say otherwise; check-attr falls back to the
+	// index where the file is missing.
+	write(t, filepath.Join(f.dir, ".gitattributes"), "", 0o644)
+	f.mustGit(f.dir, "add", ".gitattributes")
+	conv, err := rendering{}.classify(context.Background(), f.dir, f.mustGit(f.dir, "rev-parse", "HEAD"), []string{"a.txt"})
+	if err != nil || conv[0] != other {
+		t.Fatalf("a.txt: %v %v, want other", conv, err)
+	}
+}
+
+// Configuration that turns text into CRLF, ignores ctime, writes another
+// index format, conditions configuration on the branch, names a filter driver
+// as check-attr prints a state, runs a smudge gwt does not know, or replaces
+// objects is not reproduced: those creations are plain from the start.
 func TestClonedWorktreeRefusesConfigItCannotReproduce(t *testing.T) {
 	needClones(t)
 	for name, kv := range map[string][2]string{
@@ -264,11 +395,16 @@ func TestClonedWorktreeRefusesConfigItCannotReproduce(t *testing.T) {
 		"eol CRLF":                     {"core.eol", "CRLF"},
 		"trustctime off":               {"core.trustctime", "off"},
 		"checkStat minimal":            {"core.checkStat", "minimal"},
+		"index version 4":              {"index.version", "4"},
+		"manyFiles":                    {"feature.manyFiles", "true"},
+		"ignoreStat":                   {"core.ignoreStat", "true"},
 		"a driver named unspecified":   {"filter.unspecified.smudge", "false"},
 		"a driver named unset":         {"filter.unset.smudge", "cat"},
+		"a custom smudge":              {"filter.stamp.smudge", "cat"},
 		"autocrlf input still clones?": {"core.autocrlf", "input"},
 		"a bare autocrlf key":          {"core.autocrlf", ""},
 		"a replace ref":                {"replace", ""},
+		"a sparse checkout":            {"sparse", ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t)
@@ -279,6 +415,8 @@ func TestClonedWorktreeRefusesConfigItCannotReproduce(t *testing.T) {
 				old := f.mustGit(f.dir, "rev-parse", "HEAD:top.txt")
 				write(t, filepath.Join(f.home, "replacement"), "TOP\n", 0o644)
 				f.mustGit(f.dir, "replace", old, f.mustGit(f.dir, "hash-object", "-w", filepath.Join(f.home, "replacement")))
+			case kv[0] == "sparse":
+				f.mustGit(f.dir, "sparse-checkout", "set", "deep/d0")
 			case kv[1] == "":
 				data, _ := os.ReadFile(filepath.Join(f.r.common, "config"))
 				write(t, filepath.Join(f.r.common, "config"), string(data)+"[core]\n\tautocrlf\n", 0o644)
@@ -288,18 +426,21 @@ func TestClonedWorktreeRefusesConfigItCannotReproduce(t *testing.T) {
 			f.traced()
 			plain, cloned := f.plainAndCloned("config", "main")
 			sameShape(t, plain, cloned)
-			cloning := strings.Contains(f.log.String(), "gwt: cow: clone")
-			if want := kv[1] == "input"; cloning != want {
-				t.Fatalf("cloning %v, want %v:\n%s", cloning, want, f.log.String())
+			if want := kv[1] == "input"; f.cloned() != want {
+				t.Fatalf("cloning %v, want %v:\n%s", f.cloned(), want, f.log.String())
+			}
+			// Refused before registering, without a warning.
+			if strings.Contains(f.log.String(), "warning") || kv[1] != "input" && strings.Contains(f.log.String(), "worktree add --no-checkout") {
+				t.Fatalf("log:\n%s", f.log.String())
 			}
 		})
 	}
 }
 
-// A filter that fails makes plain creation fail and leave nothing; so does
-// the clone path, even where every file could have been cloned. The branch
-// stays, as Git leaves it. A filter that would succeed on a second try still
-// fails: Git's one checkout decides.
+// A custom smudge filter refuses cloning, so a failing one fails creation
+// exactly as plain creation does: nothing left, the branch kept, and an
+// unrelated registration whose checkout is missing untouched. One that would
+// succeed on a second try still fails, since Git runs it once.
 func TestClonedWorktreeFailsWhereGitFails(t *testing.T) {
 	needClones(t)
 	for name, smudge := range map[string]string{
@@ -309,6 +450,11 @@ func TestClonedWorktreeFailsWhereGitFails(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t)
 			f.fileTree()
+			other := f.create(CreateOptions{Branch: "elsewhere", Base: "main"})
+			aside := other.Path + ".aside"
+			if err := os.Rename(other.Path, aside); err != nil {
+				t.Fatal(err)
+			}
 			t.Setenv("GWT_TEST_MARK", filepath.Join(f.home, "smudged-once"))
 			write(t, filepath.Join(f.r.common, "info", "attributes"), "top.txt filter=broken\n", 0o644)
 			f.mustGit(f.dir, "config", "filter.broken.smudge", smudge)
@@ -319,40 +465,92 @@ func TestClonedWorktreeFailsWhereGitFails(t *testing.T) {
 				t.Fatal("creation succeeded past a failing required filter")
 			}
 			dest := filepath.Join(f.r.root, "broken")
-			if f.exists(dest) {
-				t.Fatalf("left %s behind", dest)
-			}
-			if strings.Contains(f.mustGit(f.dir, "worktree", "list", "--porcelain"), dest) {
-				t.Fatal("left the registration behind")
+			list := f.mustGit(f.dir, "worktree", "list", "--porcelain")
+			if f.exists(dest) || strings.Contains(list, dest) {
+				t.Fatalf("left %s or its registration behind", dest)
 			}
 			if !f.hasRef("refs/heads/broken") {
 				t.Fatal("removed the branch, which Git keeps")
+			}
+			if !strings.Contains(list, other.Path) {
+				t.Fatal("pruned an unrelated registration")
 			}
 		})
 	}
 }
 
+// The rollback and the fallback, reached the way a real failure reaches
+// them: populating fails after the clones are in, and the worktree, locked
+// while it is built, is emptied and checked out plainly, with a warning.
+func TestClonedWorktreeRecoversFromAFailedPopulate(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	f.fileTree()
+	var locked bool
+	cloneFault = func(dest string) error {
+		locked = strings.Contains(f.mustGit(f.dir, "worktree", "list", "--porcelain"), "locked initializing")
+		return errors.New("injected")
+	}
+	t.Cleanup(func() { cloneFault = nil })
+	plain, cloned := f.plainAndCloned("recovered", "main")
+	sameShape(t, plain, cloned)
+	if !locked {
+		t.Fatal("the worktree was not locked while it was built")
+	}
+	if !strings.Contains(f.log.String(), "gwt: warning: cloning from") || !strings.Contains(f.log.String(), "injected") {
+		t.Fatalf("no warning:\n%s", f.log.String())
+	}
+	if n := privateSize(t, filepath.Join(cloned, "deep", "d0", "big.bin")); n == 0 {
+		t.Fatal("a clone survived the fallback")
+	}
+}
+
+// A failing post-checkout leaves the worktree, its registration and branch,
+// as Git does, on both paths.
+func TestClonedWorktreeKeepsItAfterAFailingHook(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	f.fileTree()
+	write(t, filepath.Join(f.r.common, "hooks", "post-checkout"), "#!/bin/sh\nexit 3\n", 0o755)
+	for _, cow := range []bool{false, true} {
+		f.cloning(cow)
+		branch := fmt.Sprintf("hooked-%v", cow)
+		_, err := f.r.Create(context.Background(), CreateOptions{Branch: branch, Base: "main", NonInteractive: true})
+		dest := filepath.Join(f.r.root, branch)
+		if err == nil || !f.exists(dest) || !f.hasRef("refs/heads/"+branch) || !strings.Contains(f.mustGit(f.dir, "worktree", "list", "--porcelain"), dest) {
+			t.Fatalf("cloning %v: %v", cow, err)
+		}
+	}
+}
+
 // A clone carries its source's permissions, BSD flags and extended
 // attributes; Git's write carries the umask's, none, and only macOS's
-// provenance mark. An immutable file must not stop Git overwriting or gwt
-// removing what it does not keep.
+// provenance mark. An immutable entry, file or symlink, must not stop Git
+// overwriting or gwt removing what it does not keep.
 func TestClonedWorktreeHasGitsMetadata(t *testing.T) {
 	needClones(t)
 	f := setup(t)
 	f.fileTree()
-	target := f.mustGit(f.dir, "rev-parse", "HEAD")
 	write(t, filepath.Join(f.dir, "deep", "d3", "only-main", "x.txt"), "x\n", 0o644)
 	write(t, filepath.Join(f.dir, "deep", "d3", "f3.txt"), "changed on main\n", 0o644)
+	write(t, filepath.Join(f.dir, "deep", "d1", "becomes-link"), "a file on main\n", 0o644)
 	f.commitAll("main only")
+	f.mustGit(f.dir, "checkout", "-q", "-b", "target", "HEAD~1")
+	os.Remove(filepath.Join(f.dir, "deep", "d1", "becomes-link"))
+	if err := os.Symlink("f1.txt", filepath.Join(f.dir, "deep", "d1", "becomes-link")); err != nil {
+		t.Fatal(err)
+	}
+	f.commitAll("a symlink where main has a file")
+	target := f.mustGit(f.dir, "rev-parse", "HEAD")
+	f.mustGit(f.dir, "checkout", "-q", "main")
 	deep := filepath.Join(f.dir, "deep")
-	var flagged []string
 	for _, c := range []struct {
 		path string
 		do   func(string) error
 	}{
 		{filepath.Join(deep, "d0", "f0.txt"), func(p string) error { return os.Chmod(p, 0o600) }},
 		{filepath.Join(deep, "d1"), func(p string) error { return os.Chmod(p, 0o700) }},
-		{filepath.Join(deep, "d2", "f2.txt"), func(p string) error { return unix.Setxattr(p, "user.gwt-test", []byte("mine"), 0) }},
+		{filepath.Join(deep, "d2", "f2.txt"), func(p string) error { return unix.Setxattr(p, "user.gwt-test", []byte(strings.Repeat("v", 2048)), 0) }},
 		{filepath.Join(deep, "d3"), func(p string) error { return unix.Setxattr(p, "user.gwt-test", []byte("mine"), 0) }},
 		{filepath.Join(deep, "d0", "f4.txt"), func(p string) error { return unix.Chflags(p, unix.UF_HIDDEN) }},
 		{filepath.Join(deep, "d1", "f1.txt"), func(p string) error { return unix.Chflags(p, unix.UF_NODUMP) }},
@@ -360,22 +558,60 @@ func TestClonedWorktreeHasGitsMetadata(t *testing.T) {
 		{filepath.Join(deep, "d2", "f6.txt"), func(p string) error { return unix.Chflags(p, unix.UF_IMMUTABLE) }},
 		{filepath.Join(deep, "d3", "f3.txt"), func(p string) error { return unix.Chflags(p, unix.UF_IMMUTABLE) }},
 		{filepath.Join(deep, "d3", "only-main", "x.txt"), func(p string) error { return unix.Chflags(p, unix.UF_IMMUTABLE) }},
+		{filepath.Join(deep, "d1", "becomes-link"), func(p string) error { return unix.Chflags(p, unix.UF_IMMUTABLE) }},
+		{filepath.Join(f.dir, "bin", "alias"), func(p string) error { return clearFlagsTo(p, unix.UF_IMMUTABLE) }},
 	} {
 		if err := c.do(c.path); err != nil {
-			t.Fatal(err)
+			t.Fatal(c.path, err)
 		}
-		flagged = append(flagged, c.path)
+		t.Cleanup(func() { clearFlags(c.path) })
 	}
-	t.Cleanup(func() {
-		for _, p := range flagged {
-			unix.Chflags(p, 0)
-		}
-	})
 	f.mustGit(f.dir, "update-index", "-q", "--refresh")
 	plain, cloned := f.plainAndCloned("meta", "main")
 	sameShape(t, plain, cloned)
+	f.shares(plain, cloned, "deep/d0/big.bin")
 	plain, cloned = f.plainAndCloned("meta-older", target)
 	sameShape(t, plain, cloned)
+}
+
+// shape compares extended attribute values whole, however large.
+func TestShapeSeesLargeXattrs(t *testing.T) {
+	a, b := t.TempDir(), t.TempDir()
+	for i, dir := range []string{a, b} {
+		write(t, filepath.Join(dir, "f"), "x", 0o644)
+		value := []byte(strings.Repeat("v", 2048))
+		value[2000] = byte('0' + i)
+		if err := unix.Setxattr(filepath.Join(dir, "f"), "user.gwt-test", value, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if shape(t, a)["f"] == shape(t, b)["f"] {
+		t.Fatal("two different 2,048-byte values compared equal")
+	}
+}
+
+// clearFlagsTo sets path's own BSD flags, not a symlink's target's.
+func clearFlagsTo(path string, flags uint32) error {
+	attrs := unix.Attrlist{Bitmapcount: unix.ATTR_BIT_MAP_COUNT, Commonattr: unix.ATTR_CMN_FLAGS}
+	return unix.Setattrlist(path, &attrs, binary.NativeEndian.AppendUint32(nil, flags), unix.FSOPT_NOFOLLOW)
+}
+
+// normalize never follows a symlink: one where a file belongs is refused
+// before anything changes, so its target's mode stays.
+func TestNormalizeRefusesASymlink(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(dir, "outside")
+	write(t, outside, "x", 0o600)
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := normalize(link, false, 0o644, true); !errors.Is(err, errWrongType) {
+		t.Fatalf("normalize a symlink: %v", err)
+	}
+	if info, _ := os.Stat(outside); info.Mode().Perm() != 0o600 {
+		t.Fatalf("the target's mode changed to %v", info.Mode().Perm())
+	}
 }
 
 // A read-only directory of main's that the target lacks is still removed.
@@ -393,6 +629,7 @@ func TestClonedWorktreeRemovesReadOnlyStrays(t *testing.T) {
 	t.Cleanup(func() { os.Chmod(only, 0o755) })
 	plain, cloned := f.plainAndCloned("readonly", target)
 	sameShape(t, plain, cloned)
+	f.shares(plain, cloned, "deep/d0/big.bin")
 	if strings.Contains(f.log.String(), "warning") {
 		t.Fatalf("warned:\n%s", f.log.String())
 	}
@@ -411,9 +648,16 @@ func TestClonedWorktreeRunsGitsHooks(t *testing.T) {
 	for _, hook := range []string{"post-index-change", "post-checkout", "reference-transaction"} {
 		write(t, filepath.Join(f.r.common, "hooks", hook), "#!/bin/sh\ncat >/dev/null\n"+record+"\n", 0o755)
 	}
-	write(t, filepath.Join(f.r.common, "info", "attributes"), "top.txt filter=probe\n", 0o644)
-	f.mustGit(f.dir, "config", "filter.probe.smudge", `sh -c 'echo "filter $(env | grep -o "^GIT_[A-Z_]*" | sort | tr "\n" " ")" >> "$0"; cat' "`+logFile+`"`)
-	f.mustGit(f.dir, "config", "filter.probe.clean", "cat")
+	// LFS's own filter is the one gwt clones beside; a stand-in records its view.
+	bin := filepath.Join(f.home, "bin")
+	write(t, filepath.Join(bin, "git-lfs"), `#!/bin/sh
+echo "filter $(env | grep -o "^GIT_[A-Z_]*" | sort | tr "\n" " ")" >> "`+logFile+`"
+cat
+`, 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	write(t, filepath.Join(f.r.common, "info", "attributes"), "top.txt filter=lfs\n", 0o644)
+	f.mustGit(f.dir, "config", "filter.lfs.smudge", "git-lfs smudge -- %f")
+	f.mustGit(f.dir, "config", "filter.lfs.clean", "cat")
 	run := func(branch string, cow bool) string {
 		f.cloning(cow)
 		os.Remove(logFile)
@@ -426,8 +670,8 @@ func TestClonedWorktreeRunsGitsHooks(t *testing.T) {
 		return out
 	}
 	plain := run("hooks-plain", false)
-	// The one difference finishCheckout names: `git hook run` exports GIT_DIR,
-	// the new worktree's, where `git worktree add` unsets it for post-checkout.
+	// The one difference cow.go names: `git hook run` exports GIT_DIR, the new
+	// worktree's, where `git worktree add` unsets it for post-checkout.
 	var lines []string
 	for line := range strings.Lines(run("hooks", true)) {
 		if strings.HasPrefix(line, "post-checkout ") {
@@ -444,6 +688,28 @@ func TestClonedWorktreeRunsGitsHooks(t *testing.T) {
 	}
 }
 
+// A relative core.hooksPath names the caller's worktree: plain creation runs
+// the hook the caller has there, which the new worktree may lack (planlab's
+// .githooks/post-checkout is ignored), and so does the clone path.
+func TestClonedWorktreeRunsTheCallersHook(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	write(t, filepath.Join(f.dir, ".gitignore"), ".hooks/\n", 0o644)
+	f.fileTree()
+	logFile := filepath.Join(f.home, "hook.log")
+	write(t, filepath.Join(f.dir, ".hooks", "post-checkout"), "#!/bin/sh\necho \"ran in $(pwd -P)\" >> \""+logFile+"\"\n", 0o755)
+	f.mustGit(f.dir, "config", "core.hooksPath", ".hooks")
+	f.traced()
+	plain, cloned := f.plainAndCloned("relative-hooks", "main")
+	data, _ := os.ReadFile(logFile)
+	if want := "ran in " + canonical(plain) + "\nran in " + canonical(cloned) + "\n"; string(data) != want {
+		t.Fatalf("hook runs:\n%s\nwant:\n%s", data, want)
+	}
+	if !f.cloned() {
+		t.Fatal("did not clone")
+	}
+}
+
 // Apple's Git compares ctime in whole seconds and a clone keeps its source's
 // mtime, so creation returns only once that second has passed: an edit right
 // after, which keeps the size and restores the mtime, still shows.
@@ -454,7 +720,12 @@ func TestEditRightAfterCloningShows(t *testing.T) {
 	// Old mtimes in main, so the clones are not racily clean and only ctime
 	// can reveal the edit.
 	f.age()
+	f.traced()
+	// Creation and the edit fit in one second, which is when the edit would
+	// otherwise go unseen.
+	time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
 	x := f.create(CreateOptions{Branch: "edit", Base: "main"})
+	f.shares("", x.Path, "deep/d0/big.bin")
 	p := filepath.Join(x.Path, "top.txt")
 	info, err := os.Stat(p)
 	if err != nil {
@@ -471,29 +742,76 @@ func TestEditRightAfterCloningShows(t *testing.T) {
 	}
 }
 
-// A linked worktree already at the commit is the closer source: stacking a
-// branch on it clones what it holds rather than main's other tree.
+// Configuration can depend on the worktree: an include conditioned on the
+// branch or the Git directory can reach the new worktree and not the caller.
+// The clone path compares the new worktree's own configuration and, where it
+// differs, has Git write the whole checkout, here as CRLF text.
+func TestClonedWorktreeReadsTheNewWorktreesConfig(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	write(t, filepath.Join(f.dir, ".gitattributes"), "deep/** text\n", 0o644)
+	f.fileTree()
+	write(t, filepath.Join(f.home, "crlf.gitconfig"), "[core]\n\tautocrlf = true\n", 0o644)
+	f.mustGit(f.dir, "config", "includeIf.onbranch:conditional*.path", filepath.Join(f.home, "crlf.gitconfig"))
+	f.traced()
+	plain, cloned := f.plainAndCloned("conditional", "main")
+	sameShape(t, plain, cloned)
+	if data, _ := os.ReadFile(filepath.Join(plain, "deep", "d0", "f0.txt")); !strings.Contains(string(data), "\r\n") {
+		t.Fatalf("the fixture no longer converts: %q", data)
+	}
+	if !strings.Contains(f.log.String(), "configuration differs") {
+		t.Fatalf("no fallback:\n%s", f.log.String())
+	}
+}
+
+// A linked worktree already at the commit is the closer source: a branch
+// stacked on it clones its files, its own changes included.
 func TestStackedCreationClonesFromTheCaller(t *testing.T) {
 	needClones(t)
 	f := setup(t)
 	f.fileTree()
 	caller := f.create(CreateOptions{Branch: "caller", Base: "main"})
-	write(t, filepath.Join(caller.Path, "deep", "d0", "f0.txt"), "caller's work\n", 0o644)
-	f.mustGit(caller.Path, "commit", "-qam", "caller work")
+	write(t, filepath.Join(caller.Path, "deep", "d2", "stack.bin"), strings.Repeat("stacked!", 8192), 0o644)
+	f.mustGit(caller.Path, "add", "-A")
+	f.mustGit(caller.Path, "commit", "-qm", "caller work")
 	r, err := Open(context.Background(), caller.Path, f.home, &f.log)
 	if err != nil {
 		t.Fatal(err)
 	}
-	same := func(a, b string) bool {
-		ra, _ := filepath.EvalSymlinks(a)
-		rb, _ := filepath.EvalSymlinks(b)
-		return ra == rb
+	stacked, err := r.Create(context.Background(), CreateOptions{Branch: "stacked", NonInteractive: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if got := r.source(context.Background(), f.mustGit(caller.Path, "rev-parse", "HEAD")); !same(got, caller.Path) {
-		t.Fatalf("source %s, want the caller %s", got, caller.Path)
+	if n := privateSize(t, filepath.Join(stacked.Path, "deep", "d2", "stack.bin")); n != 0 {
+		t.Fatalf("the caller's change was written afresh (%d private bytes), not cloned from the caller", n)
 	}
-	if got := r.source(context.Background(), f.mustGit(f.dir, "rev-parse", "HEAD")); !same(got, f.dir) {
-		t.Fatalf("source %s for main's commit, want main", got)
+}
+
+// A submodule's path is Git's alone: plain creation leaves it an empty
+// directory, and so does the clone path, which clones everything around it.
+func TestClonedWorktreeLeavesSubmodulesToGit(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	f.fileTree()
+	f.mustGit(f.dir, "update-index", "--add", "--cacheinfo", "160000,"+f.mustGit(f.dir, "rev-parse", "HEAD")+",deep/d0/sub")
+	f.mustGit(f.dir, "commit", "-qm", "a submodule")
+	plain, cloned := f.plainAndCloned("submodule", "main")
+	sameShape(t, plain, cloned)
+}
+
+// /bin/ls reads the ACL probe: a GNU ls first on PATH, which lacks -e, does not
+// stop cloning.
+func TestCloningIgnoresAnotherLsOnPath(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	f.fileTree()
+	bin := filepath.Join(f.home, "bin")
+	write(t, filepath.Join(bin, "ls"), "#!/bin/sh\nexit 2\n", 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	f.traced()
+	f.create(CreateOptions{Branch: "gnu-ls", Base: "main"})
+	if !f.cloned() {
+		t.Fatalf("did not clone:\n%s", f.log.String())
 	}
 }
 
@@ -538,10 +856,25 @@ func TestDecideConversion(t *testing.T) {
 	}
 }
 
+func TestParsePointer(t *testing.T) {
+	oid := strings.Repeat("ab", 32)
+	for text, want := range map[string]string{
+		"version https://git-lfs.github.com/spec/v1\noid sha256:" + oid + "\nsize 12\n":                               oid,
+		"version https://git-lfs.github.com/spec/v1\next-0-foo sha256:" + oid + "\noid sha256:" + oid + "\nsize 12\n": "",
+		"version https://git-lfs.github.com/spec/v1\noid sha256:zz\nsize 12\n":                                        "",
+		"version https://git-lfs.github.com/spec/v1\noid sha256:" + oid + "\nsize 12\nzz-key value\n":                 "",
+		"not a pointer\n": "",
+	} {
+		if got, _ := parsePointer([]byte(text)); got != want {
+			t.Errorf("%q: %q, want %q", text, got, want)
+		}
+	}
+}
+
 // lfsFake is a stand-in git-lfs on PATH, configured as `git lfs install`
-// writes the smudge and clean commands: smudge reads the object the pointer
-// names from the local store, clean stores content and prints its pointer
-// (passing a pointer through, as git-lfs does).
+// writes the smudge command: smudge reads the object the pointer names from
+// the local store, clean stores content and prints its pointer (passing a
+// pointer through, as git-lfs does).
 func lfsFake(t *testing.T, f *fixture) {
 	t.Helper()
 	bin := filepath.Join(f.home, "bin")
@@ -572,9 +905,9 @@ esac
 	f.mustGit(f.dir, "config", "filter.lfs.required", "true")
 	write(t, filepath.Join(f.dir, ".gitattributes"), "assets/** filter=lfs -text\n", 0o644)
 	for i := range 5 {
-		write(t, filepath.Join(f.dir, "assets", fmt.Sprintf("a%d.bin", i)), strings.Repeat(fmt.Sprint(i), 4000), 0o644)
+		write(t, filepath.Join(f.dir, "assets", fmt.Sprintf("a%d.bin", i)), strings.Repeat(fmt.Sprint(i), 16384), 0o644)
 	}
-	f.fileTree() // 42 + .gitattributes + 5 assets = 48 regular files
+	f.fileTree() // 43 + .gitattributes + 5 assets = 49 regular files
 }
 
 func lfsObject(t *testing.T, f *fixture, path string) string {
@@ -600,43 +933,58 @@ func TestClonedLFSFilesHoldTheirObjects(t *testing.T) {
 	f.traced()
 	plain, cloned := f.plainAndCloned("lfs", "main")
 	sameShape(t, plain, cloned)
-	if !strings.Contains(f.log.String(), "verify 43 of 43") || !strings.Contains(f.log.String(), "lfs 5 of 5") {
+	if !strings.Contains(f.log.String(), "verify 44 of 44") || !strings.Contains(f.log.String(), "lfs 5 of 5") {
 		t.Fatalf("expected every file vouched for, the LFS ones from the store:\n%s", f.log.String())
 	}
+	f.shares(plain, cloned, "assets/a0.bin")
 }
 
 // An object missing from the local store makes Git LFS's smudge fail, so plain
-// creation fails; the clone path must not succeed on main's copy. Main's
-// entries are old, as a checkout in use has them: a racily clean entry would
-// have Git run the clean filter while gwt reads main's dirt, and Git LFS's
-// clean stores the object again, as any `git status` in main would.
+// creation fails, and the clone path must too. Preparing the clone must not
+// run main's clean filter, which would store the object again: here main's
+// entries are racily clean, as right after a checkout, and the object stays
+// missing.
 func TestClonedLFSNeedsTheObjectLocally(t *testing.T) {
 	needClones(t)
-	f := setup(t)
-	lfsFake(t, f)
-	f.age()
-	object := lfsObject(t, f, "assets/a1.bin")
-	if err := os.Remove(object); err != nil {
-		t.Fatal(err)
-	}
-	for _, cow := range []bool{false, true} {
-		f.cloning(cow)
-		branch := fmt.Sprintf("missing-%v", cow)
-		if _, err := f.r.Create(context.Background(), CreateOptions{Branch: branch, Base: "main", NonInteractive: true}); err == nil {
-			t.Fatalf("cloning %v: creation succeeded without the object", cow)
-		}
-		if f.exists(filepath.Join(f.r.root, branch)) {
-			t.Fatalf("cloning %v: left the worktree behind", cow)
-		}
-	}
-	if f.exists(object) {
-		t.Fatal("the object came back; the test no longer covers a missing one")
+	for _, aged := range []bool{true, false} {
+		t.Run(fmt.Sprintf("aged %v", aged), func(t *testing.T) {
+			f := setup(t)
+			lfsFake(t, f)
+			if aged {
+				f.age()
+			}
+			other := f.create(CreateOptions{Branch: "elsewhere", Base: "main"})
+			if err := os.Rename(other.Path, other.Path+".aside"); err != nil {
+				t.Fatal(err)
+			}
+			object := lfsObject(t, f, "assets/a1.bin")
+			if err := os.Remove(object); err != nil {
+				t.Fatal(err)
+			}
+			for _, cow := range []bool{false, true} {
+				f.cloning(cow)
+				branch := fmt.Sprintf("missing-%v", cow)
+				if _, err := f.r.Create(context.Background(), CreateOptions{Branch: branch, Base: "main", NonInteractive: true}); err == nil {
+					t.Fatalf("cloning %v: creation succeeded without the object", cow)
+				}
+				if f.exists(filepath.Join(f.r.root, branch)) {
+					t.Fatalf("cloning %v: left the worktree behind", cow)
+				}
+			}
+			if f.exists(object) {
+				t.Fatal("the object came back")
+			}
+			if !strings.Contains(f.mustGit(f.dir, "worktree", "list", "--porcelain"), other.Path) {
+				t.Fatal("the rollback pruned an unrelated registration")
+			}
+		})
 	}
 }
 
 // An object the smudge cannot read fails plain creation, and the clone path;
-// one whose bytes are wrong is what both write, since the smudge copies the
-// store's file as it is.
+// one whose bytes are wrong, or whose size is, is what both write, since the
+// smudge copies the store's file as it is. One that is a symlink is left to
+// the smudge, and nothing outside the checkout changes.
 func TestClonedLFSFollowsTheStore(t *testing.T) {
 	needClones(t)
 	t.Run("unreadable", func(t *testing.T) {
@@ -655,31 +1003,48 @@ func TestClonedLFSFollowsTheStore(t *testing.T) {
 			}
 		}
 	})
-	t.Run("corrupt", func(t *testing.T) {
+	for name, content := range map[string]string{
+		"corrupt":    strings.Repeat("X", 16384),
+		"wrong size": "short",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			lfsFake(t, f)
+			f.age()
+			if err := os.WriteFile(lfsObject(t, f, "assets/a3.bin"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			plain, cloned := f.plainAndCloned("store", "main")
+			sameShape(t, plain, cloned)
+			f.shares(plain, cloned, "assets/a4.bin")
+		})
+	}
+	t.Run("symlinked", func(t *testing.T) {
 		f := setup(t)
 		lfsFake(t, f)
 		f.age()
 		object := lfsObject(t, f, "assets/a3.bin")
-		if err := os.WriteFile(object, []byte(strings.Repeat("X", 4000)), 0o644); err != nil {
+		outside := filepath.Join(f.home, "outside-object")
+		data, _ := os.ReadFile(object)
+		write(t, outside, string(data), 0o600)
+		os.Remove(object)
+		if err := os.Symlink(outside, object); err != nil {
 			t.Fatal(err)
 		}
-		plain, cloned := f.plainAndCloned("corrupt", "main")
+		plain, cloned := f.plainAndCloned("symlinked", "main")
+		sameShape(t, plain, cloned)
+		if info, _ := os.Stat(outside); info.Mode().Perm() != 0o600 {
+			t.Fatalf("creation changed a file outside the checkout to %v", info.Mode().Perm())
+		}
+	})
+	t.Run("a large blob under the rule", func(t *testing.T) {
+		f := setup(t)
+		write(t, filepath.Join(f.dir, "assets", "early.bin"), strings.Repeat("e", 64<<10), 0o644)
+		f.commitAll("committed before the LFS rule")
+		lfsFake(t, f)
+		plain, cloned := f.plainAndCloned("early", "main")
 		sameShape(t, plain, cloned)
 	})
-}
-
-// age gives main's files an hour-old mtime and refreshes its index, so no
-// entry is racily clean, as in a checkout in use.
-func (f *fixture) age() {
-	f.t.Helper()
-	hour := time.Now().Add(-time.Hour)
-	filepath.Walk(f.dir, func(p string, info os.FileInfo, err error) error {
-		if err == nil && info.Mode().IsRegular() && !strings.Contains(p, "/.git/") {
-			os.Chtimes(p, hour, hour)
-		}
-		return nil
-	})
-	f.mustGit(f.dir, "update-index", "-q", "--refresh")
 }
 
 // LFS paths are vouched for only when Git LFS's own smudge would run here.
@@ -696,10 +1061,12 @@ func TestLFSSmudgeMustBeActive(t *testing.T) {
 		"the smudge skipped by config":   {config: [2]string{"filter.lfs.smudge", "git-lfs smudge --skip -- %f"}},
 		"GIT_LFS_SKIP_SMUDGE":            {env: [2]string{"GIT_LFS_SKIP_SMUDGE", "1"}},
 		"a fetch exclusion":              {config: [2]string{"lfs.fetchexclude", "assets/**"}},
+		"a fetch inclusion":              {config: [2]string{"lfs.fetchinclude", "assets/**"}},
 		"a relocated store":              {config: [2]string{"lfs.storage", "/elsewhere"}},
 		"a .lfsconfig in the target":     {lfsconfig: true},
 		"process wins over smudge":       {config: [2]string{"filter.lfs.process", "my-lfs filter-process"}},
 		"git lfs install's process form": {config: [2]string{"filter.lfs.process", "git-lfs filter-process"}, want: true},
+		"no git-lfs to run it":           {env: [2]string{"PATH", "/usr/bin:/bin"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := setup(t)
@@ -710,52 +1077,14 @@ func TestLFSSmudgeMustBeActive(t *testing.T) {
 			if c.env[0] != "" {
 				t.Setenv(c.env[0], c.env[1])
 			}
-			dst := &tree{blobs: map[string]blob{}}
-			if c.lfsconfig {
-				dst.blobs[".lfsconfig"] = blob{mode: "100644"}
+			cfg, err := readConfig(ctx, f.dir)
+			if err != nil {
+				t.Fatal(err)
 			}
-			ren, err := checkoutConfig(ctx, f.dir, f.r.common, dst)
-			if err != nil || ren.lfs != c.want {
-				t.Fatalf("lfs %v (%v), want %v", ren.lfs, err, c.want)
+			if got := cfg.rendering("", c.lfsconfig).lfs; got != c.want {
+				t.Fatalf("lfs %v, want %v", got, c.want)
 			}
 		})
-	}
-}
-
-// reconcile removes what the target lacks inside a directory cloned whole and
-// gives directories Git's mode.
-func TestReconcileRemovesWhatTheTargetLacks(t *testing.T) {
-	dest := t.TempDir()
-	write(t, filepath.Join(dest, "d", "keep.txt"), "k", 0o644)
-	write(t, filepath.Join(dest, "d", "stray.txt"), "s", 0o644)
-	write(t, filepath.Join(dest, "d", "sub", "stray"), "s", 0o644)
-	write(t, filepath.Join(dest, "d", "wasdir", "x"), "s", 0o644)
-	if err := os.Chmod(filepath.Join(dest, "d"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	dst := &tree{
-		blobs: map[string]blob{"d/keep.txt": {mode: "100644"}, "d/wasdir": {mode: "100644"}},
-		trees: map[string]string{"d": "x"},
-		links: map[string]bool{},
-	}
-	umask, err := probeUmask(context.Background(), dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	files, err := reconcile(dest, dst, plan{dirs: []string{"d"}}, umask)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !slices.Equal(files, []string{"d/keep.txt"}) {
-		t.Fatalf("candidates %v", files)
-	}
-	for _, gone := range []string{"d/stray.txt", "d/sub", "d/wasdir"} {
-		if _, err := os.Lstat(filepath.Join(dest, gone)); err == nil {
-			t.Errorf("%s survived", gone)
-		}
-	}
-	if info, _ := os.Stat(filepath.Join(dest, "d")); info.Mode().Perm() != 0o777&^os.FileMode(umask) {
-		t.Errorf("directory mode %v", info.Mode().Perm())
 	}
 }
 
@@ -771,7 +1100,7 @@ func TestInheritedACLsAreNotCloned(t *testing.T) {
 	f.mustRun("chmod", "+a", "group:everyone allow read,file_inherit,directory_inherit", f.r.root)
 	f.traced()
 	plain, cloned := f.plainAndCloned("acl", "main")
-	if strings.Contains(f.log.String(), "gwt: cow: clone") {
+	if f.cloned() {
 		t.Fatalf("cloned under an inherited ACL:\n%s", f.log.String())
 	}
 	acl := func(dir string) string {
@@ -784,13 +1113,38 @@ func TestInheritedACLsAreNotCloned(t *testing.T) {
 	}
 }
 
-func (f *fixture) mustRun(name string, args ...string) string {
-	f.t.Helper()
-	out, err := exec.Command(name, args...).CombinedOutput()
-	if err != nil {
-		f.t.Fatalf("%s %v: %v: %s", name, args, err, out)
+// reconcile removes what the target lacks inside a directory cloned whole,
+// or wants as a symlink, and gives directories Git's mode.
+func TestReconcileRemovesWhatTheTargetLacks(t *testing.T) {
+	dest := t.TempDir()
+	write(t, filepath.Join(dest, "d", "keep.txt"), "k", 0o644)
+	write(t, filepath.Join(dest, "d", "stray.txt"), "s", 0o644)
+	write(t, filepath.Join(dest, "d", "sub", "stray"), "s", 0o644)
+	write(t, filepath.Join(dest, "d", "wasdir", "x"), "s", 0o644)
+	write(t, filepath.Join(dest, "d", "link"), "a file where a symlink goes", 0o644)
+	if err := os.Chmod(filepath.Join(dest, "d"), 0o700); err != nil {
+		t.Fatal(err)
 	}
-	return string(out)
+	dst := &tree{
+		blobs: map[string]blob{"d/keep.txt": {mode: "100644"}, "d/wasdir": {mode: "100644"}, "d/link": {mode: "120000"}},
+		trees: map[string]string{"d": "x"},
+		links: map[string]bool{},
+	}
+	files, err := reconcile(dest, dst, plan{dirs: []string{"d"}}, 0o022)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(files, []string{"d/keep.txt"}) {
+		t.Fatalf("candidates %v", files)
+	}
+	for _, gone := range []string{"d/stray.txt", "d/sub", "d/wasdir", "d/link"} {
+		if _, err := os.Lstat(filepath.Join(dest, gone)); err == nil {
+			t.Errorf("%s survived", gone)
+		}
+	}
+	if info, _ := os.Stat(filepath.Join(dest, "d")); info.Mode().Perm() != 0o755 {
+		t.Errorf("directory mode %v", info.Mode().Perm())
+	}
 }
 
 // Below cloneMinFiles creation is plain Git's, untouched.
@@ -802,10 +1156,49 @@ func TestSmallCheckoutsAreNotCloned(t *testing.T) {
 	f.fileTree()
 	f.traced()
 	f.create(CreateOptions{Branch: "small", Base: "main"})
-	if strings.Contains(f.log.String(), "gwt: cow:") {
+	if strings.Contains(f.log.String(), "worktree add") {
 		t.Fatalf("cloned a %d-entry checkout:\n%s", f.r.indexEntries(), f.log.String())
 	}
-	if n := f.r.indexEntries(); n != 43 {
-		t.Fatalf("index entries %d, want 43", n)
+	if n := f.r.indexEntries(); n != 44 {
+		t.Fatalf("index entries %d, want 44", n)
+	}
+}
+
+// Undoing a failed creation removes that worktree and its registration alone,
+// even where Git's removal cannot (an immutable file), and leaves an
+// unrelated registration whose checkout is missing for Git's prune to judge.
+func TestUnregisterRemovesOnlyItsWorktree(t *testing.T) {
+	f := setup(t)
+	other := f.create(CreateOptions{Branch: "elsewhere", Base: "main"})
+	if err := os.Rename(other.Path, other.Path+".aside"); err != nil {
+		t.Fatal(err)
+	}
+	x := f.create(CreateOptions{Branch: "failed", Base: "main"})
+	stuck := filepath.Join(x.Path, "stuck")
+	write(t, stuck, "x", 0o644)
+	if err := unix.Chflags(stuck, unix.UF_IMMUTABLE); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { unix.Chflags(stuck, 0) })
+	destGit := f.mustGit(x.Path, "rev-parse", "--absolute-git-dir")
+	if err := f.r.unregister(context.Background(), x.Path, destGit); err != nil {
+		t.Fatal(err)
+	}
+	list := f.mustGit(f.dir, "worktree", "list", "--porcelain")
+	if f.exists(x.Path) || strings.Contains(list, x.Path) {
+		t.Fatal("left the failed worktree behind")
+	}
+	if !strings.Contains(list, other.Path) {
+		t.Fatal("pruned an unrelated registration")
+	}
+}
+
+// A blob larger than any pointer under an LFS rule is content committed
+// before the rule: it is left to Git and never read into memory.
+func TestLFSPointersSkipsLargeBlobs(t *testing.T) {
+	dst := &tree{blobs: map[string]blob{"a.bin": {id: strings.Repeat("ab", 20), size: maxPointer + 1}}}
+	got, err := lfsPointers(context.Background(), filepath.Join(t.TempDir(), "missing"), dst, []string{"a.bin"})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("%v %v", got, err)
 	}
 }
