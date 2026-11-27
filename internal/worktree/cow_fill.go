@@ -87,6 +87,11 @@ func (r *Repo) populate(ctx context.Context, dest, destGit string, s prep, phase
 	if !own.same(s.config) {
 		return populated{}, errors.New("the new worktree's configuration differs from the caller's")
 	}
+	if s.srcHead, err = git(ctx, s.src, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
+		return populated{}, fmt.Errorf("reading the source's commit: %w", err)
+	}
+	_, noLFSConfig := git(ctx, dest, "cat-file", "-e", s.commit+":.lfsconfig")
+	s.render = s.config.rendering(filepath.Join(r.common, "lfs", "objects"), noLFSConfig == nil)
 	var srcTree, dstTree *tree
 	var skip map[string]bool
 	errs := make([]error, 3)

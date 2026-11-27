@@ -140,7 +140,9 @@ succeeds, fails and runs hooks where plain creation does. Each test in
 and reads APFS's private size to show the clones survived. Its exceptions are
 deliberate: a clone keeps its source's modification time and macOS's
 provenance mark, and post-checkout sees the new worktree's `GIT_DIR`, which
-`git worktree add` unsets for it.
+`git worktree add` unsets for it. Under a relative `core.hooksPath` the hook
+runs from the caller's hooks, as plain creation's does, and sees that path made
+absolute in its configuration.
 
 Git's own checkout keeps the promise. gwt registers the worktree locked, as
 Git does, and clones into it. It writes an index that vouches only for clones

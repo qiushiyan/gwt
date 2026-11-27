@@ -583,46 +583,94 @@ func TestRemoveSeesEditsAStatConfigHides(t *testing.T) {
 // Apple's Git compares ctime in whole seconds: an edit in the second Git last
 // recorded a file, keeping its size and restoring its mtime, leaves every stat
 // field Git compares as it was, under any configuration. Removal still sees
-// it, and keeps it in the recovery ref.
+// it, and keeps it in the recovery ref, whatever the file is called: a name
+// Git would read as quoted, or one holding a newline.
 func TestRemoveSeesAnEditInTheSecondGitRecorded(t *testing.T) {
-	f := setup(t)
-	write(t, filepath.Join(f.dir, "notes.txt"), "draft one\n", 0644)
-	f.mustGit(f.dir, "add", "notes.txt")
-	f.mustGit(f.dir, "commit", "-qm", "notes")
-	x := f.create(CreateOptions{Branch: "same-second"})
-	p := filepath.Join(x.Path, "notes.txt")
-	old := time.Now().Add(-time.Hour)
-	for attempt := 0; ; attempt++ {
-		// Everything below lands in one second; retry if it straddles one.
-		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
-		start := time.Now().Unix()
-		write(t, p, "draft one\n", 0644)
-		if err := os.Chtimes(p, old, old); err != nil {
-			t.Fatal(err)
-		}
-		f.mustGit(x.Path, "update-index", "--really-refresh")
-		write(t, p, "draft two\n", 0644)
-		if err := os.Chtimes(p, old, old); err != nil {
-			t.Fatal(err)
-		}
-		if time.Now().Unix() == start {
-			break
-		}
-		if attempt == 3 {
-			t.Skip("could not fit the edit into one second")
-		}
+	for name, file := range map[string]string{
+		"plain":   "notes.txt",
+		"quoted":  `"notes.txt"`, // beside an unchanged notes.txt
+		"newline": "notes\nnext.txt",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			write(t, filepath.Join(f.dir, "notes.txt"), "draft one\n", 0644)
+			write(t, filepath.Join(f.dir, file), "draft one\n", 0644)
+			f.mustGit(f.dir, "add", "-A")
+			f.mustGit(f.dir, "commit", "-qm", "notes")
+			x := f.create(CreateOptions{Branch: "same-second"})
+			p := filepath.Join(x.Path, file)
+			old := time.Now().Add(-time.Hour)
+			for attempt := 0; ; attempt++ {
+				// Everything below lands in one second; retry if it straddles one.
+				time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+				start := time.Now().Unix()
+				write(t, p, "draft one\n", 0644)
+				if err := os.Chtimes(p, old, old); err != nil {
+					t.Fatal(err)
+				}
+				f.mustGit(x.Path, "update-index", "--really-refresh")
+				write(t, p, "draft two\n", 0644)
+				if err := os.Chtimes(p, old, old); err != nil {
+					t.Fatal(err)
+				}
+				if time.Now().Unix() == start {
+					break
+				}
+				if attempt == 3 {
+					t.Skip("could not fit the edit into one second")
+				}
+			}
+			if out := f.mustGit(x.Path, "status", "--porcelain"); out != "" {
+				t.Fatalf("the fixture no longer hides the edit from plain status: %q", out)
+			}
+			if _, err := remove1(f.r, "same-second", RemoveOptions{KeepBranch: true}); err == nil || !f.exists(x.Path) {
+				t.Fatalf("removed a checkout holding an edit: %v", err)
+			}
+			result, err := remove1(f.r, "same-second", RemoveOptions{KeepBranch: true, DiscardDirty: true})
+			if err != nil || result.RecoveryRef == "" {
+				t.Fatalf("%+v %v", result, err)
+			}
+			if got := f.mustGit(f.dir, "show", result.RecoveryRef+":"+file); got != "draft two" {
+				t.Fatalf("recovery ref holds %q", got)
+			}
+		})
 	}
-	if out := f.mustGit(x.Path, "status", "--porcelain"); out != "" {
-		t.Fatalf("the fixture no longer hides the edit from plain status: %q", out)
-	}
-	if _, err := remove1(f.r, "same-second", RemoveOptions{KeepBranch: true}); err == nil || !f.exists(x.Path) {
-		t.Fatalf("removed a checkout holding an edit: %v", err)
-	}
-	result, err := remove1(f.r, "same-second", RemoveOptions{KeepBranch: true, DiscardDirty: true})
-	if err != nil || result.RecoveryRef == "" {
-		t.Fatalf("%+v %v", result, err)
-	}
-	if got := f.mustGit(f.dir, "show", result.RecoveryRef+":notes.txt"); got != "draft two" {
-		t.Fatalf("recovery ref holds %q", got)
+}
+
+// A ctime that moved with the content unchanged, as a chmod and its undo
+// leave it, is no edit: removal takes the checkout, whatever the name, and
+// for a symlink Git checked out as a file (core.symlinks false).
+func TestRemoveTakesACheckoutWhoseOnlyChangeIsItsCtime(t *testing.T) {
+	for name, file := range map[string]string{
+		"newline": "notes\nnext.txt",
+		"symlink": "link",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			if name == "symlink" {
+				if err := os.Symlink("target.txt", filepath.Join(f.dir, file)); err != nil {
+					t.Fatal(err)
+				}
+				f.mustGit(f.dir, "config", "core.symlinks", "false")
+			} else {
+				write(t, filepath.Join(f.dir, file), "draft one\n", 0644)
+			}
+			f.mustGit(f.dir, "add", "-A")
+			f.mustGit(f.dir, "commit", "-qm", "notes")
+			x := f.create(CreateOptions{Branch: "only-ctime"})
+			p := filepath.Join(x.Path, file)
+			// Both are regular files on disk, the symlink by core.symlinks.
+			if info, err := os.Lstat(p); err != nil || !info.Mode().IsRegular() {
+				t.Fatalf("the fixture's %s is %v (%v)", file, info, err)
+			}
+			for _, mode := range []os.FileMode{0600, 0644} {
+				if err := os.Chmod(p, mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := remove1(f.r, "only-ctime", RemoveOptions{KeepBranch: true}); err != nil || f.exists(x.Path) {
+				t.Fatalf("refused a clean checkout: %v", err)
+			}
+		})
 	}
 }

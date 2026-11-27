@@ -284,9 +284,18 @@ func hiddenEdit(ctx context.Context, dir string, entries []indexEntry) (bool, er
 				suspect[i] = true
 				continue
 			}
-			// A symlink's blob is its target, stored as it is.
-			target, err := os.Readlink(path)
-			if err != nil || objectID(len(e.id)/2, []byte(target)) != e.id {
+			// A symlink's blob is its target, stored as it is; with
+			// core.symlinks false Git checks it out as a file holding it.
+			var target []byte
+			var err error
+			if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+				var s string
+				s, err = os.Readlink(path)
+				target = []byte(s)
+			} else {
+				target, err = os.ReadFile(path)
+			}
+			if err != nil || objectID(len(e.id)/2, target) != e.id {
 				differs.Store(true)
 			}
 		}
@@ -297,10 +306,7 @@ func hiddenEdit(ctx context.Context, dir string, entries []indexEntry) (bool, er
 	var paths, ids []string
 	for i, e := range entries {
 		if suspect[i] {
-			if strings.Contains(e.path, "\n") {
-				return true, nil // hash-object reads paths by line
-			}
-			paths, ids = append(paths, e.path), append(ids, e.id)
+			paths, ids = append(paths, cquote(e.path)), append(ids, e.id)
 		}
 	}
 	if len(paths) == 0 {
@@ -319,6 +325,27 @@ func hiddenEdit(ctx context.Context, dir string, entries []indexEntry) (bool, er
 // any write changes a file's ctime, so with these a ctime that moved costs a
 // rehash, never a false verdict either way.
 var fullStatCheck = []string{"-c", "core.trustctime=true", "-c", "core.checkStat=default"}
+
+// cquote quotes a path the way Git reads a quoted line of --stdin-paths:
+// a line that opens with a double quote is unquoted, so every path is
+// quoted, which also carries a newline in a name.
+func cquote(path string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for i := 0; i < len(path); i++ {
+		switch c := path[i]; {
+		case c == '"' || c == '\\':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+		case c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, "\\%03o", c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
+}
 
 // objectID is the Git blob id of data, in the repository's hash.
 func objectID(size int, data []byte) string {

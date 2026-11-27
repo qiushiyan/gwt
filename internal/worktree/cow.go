@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -68,7 +67,7 @@ var errCloneUnsupported = errors.New("cloning unsupported here")
 func (r *Repo) checkout(ctx context.Context, dest string, args []string) error {
 	opts := r.parallelCheckout(ctx)
 	phase := phases()
-	s, err := r.cloneSetup(ctx, dest, args)
+	s, err := r.cloneSetup(ctx, dest)
 	phase("setup")
 	if err != nil {
 		if !errors.Is(err, errCloneUnsupported) {
@@ -81,30 +80,33 @@ func (r *Repo) checkout(ctx context.Context, dest string, args []string) error {
 	return r.cloneCheckout(ctx, dest, args, s, phase)
 }
 
-// prep is what cloneSetup established for one creation.
+// prep is what one creation's clone path works from: cloneSetup's findings,
+// then the commit and source cloneCheckout reads once the worktree is
+// registered, and populate's reading of the source.
 type prep struct {
-	src, commit, srcHead string
-	config               gitConfig // the caller's, which the new worktree must read too
-	render               rendering
-	umask                uint32
-	hooks                string // where the caller's Git finds hooks, absolute
-	opts                 []string
+	config gitConfig // the caller's, which the new worktree must read too
+	umask  uint32
+	hooks  string // where the caller's Git finds hooks, absolute
+	opts   []string
+
+	commit, src string // what `git worktree add` checked out, and the source checkout
+
+	srcHead string
+	render  rendering
 }
 
 // cloneSetup decides, before anything is registered, whether this creation
 // can clone, and gathers what it needs to. It reads configuration once, in
-// the caller's context; populate checks the new worktree reads the same.
-func (r *Repo) cloneSetup(ctx context.Context, dest string, args []string) (prep, error) {
+// the caller's context; populate checks the new worktree reads the same. The
+// commit is left to `git worktree add`, which alone resolves its arguments as
+// it checks out (a branch and a tag can share a name).
+func (r *Repo) cloneSetup(ctx context.Context, dest string) (prep, error) {
 	if !cloneSupported {
 		return prep{}, errCloneUnsupported
 	}
 	// A bare main has no index, so it reads as empty.
 	if n := r.indexEntries(); n == 0 || n < cloneMinFiles {
 		return prep{}, errCloneUnsupported
-	}
-	commit, err := git(ctx, r.dir, "rev-parse", "--verify", "--end-of-options", args[len(args)-1]+"^{commit}")
-	if err != nil {
-		return prep{}, errCloneUnsupported // plain creation reports it
 	}
 	cfg, err := readConfig(ctx, r.dir)
 	if err != nil {
@@ -113,30 +115,30 @@ func (r *Repo) cloneSetup(ctx context.Context, dest string, args []string) (prep
 	if err := cfg.refusal(); err != nil {
 		return prep{}, err
 	}
+	if os.Getenv("GIT_INDEX_VERSION") != "" {
+		return prep{}, errCloneUnsupported // Git would write that index version
+	}
 	if refs, _ := git(ctx, r.dir, "for-each-ref", "--count=1", "--format=%(refname)", "refs/replace/"); refs != "" {
 		return prep{}, errCloneUnsupported // Git would write another blob than the tree names
 	}
-	src := r.source(ctx, commit)
-	if sparse, _ := git(ctx, src, "config", "--bool", "core.sparseCheckout"); sparse == "true" {
+	// The source is the caller (whose configuration refusal read) or main.
+	if sparse, _ := git(ctx, r.main, "config", "--bool", "core.sparseCheckout"); sparse == "true" {
 		return prep{}, errCloneUnsupported
-	}
-	srcHead, err := git(ctx, src, "rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil {
-		return prep{}, err
 	}
 	hooks, err := git(ctx, r.dir, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
 	if err != nil {
 		return prep{}, err
 	}
-	umask, err := probeWrite(ctx, filepath.Dir(dest), r.common)
+	// Git writes into an existing empty destination, under its own ACL.
+	where := filepath.Dir(dest)
+	if info, err := os.Stat(dest); err == nil && info.IsDir() {
+		where = dest
+	}
+	umask, err := probeWrite(ctx, where, r.common)
 	if err != nil {
 		return prep{}, err
 	}
-	_, noLFSConfig := git(ctx, r.dir, "cat-file", "-e", commit+":.lfsconfig")
-	return prep{
-		src: src, commit: commit, srcHead: srcHead, config: cfg, hooks: hooks, umask: umask,
-		render: cfg.rendering(filepath.Join(r.common, "lfs", "objects"), noLFSConfig == nil),
-	}, nil
+	return prep{config: cfg, hooks: hooks, umask: umask}, nil
 }
 
 // cloneCheckout registers the worktree locked, as `git worktree add` holds it
@@ -152,6 +154,10 @@ func (r *Repo) cloneCheckout(ctx context.Context, dest string, args []string, s 
 	phase("worktree add --no-checkout --lock")
 	destGit, err := git(ctx, dest, "rev-parse", "--absolute-git-dir")
 	if err == nil {
+		s.commit, err = git(ctx, dest, "rev-parse", "--verify", "HEAD^{commit}")
+	}
+	if err == nil {
+		s.src = r.source(ctx, s.commit)
 		err = r.fill(ctx, dest, destGit, s, phase)
 	}
 	if err != nil {
@@ -191,13 +197,17 @@ func (r *Repo) fill(ctx context.Context, dest, destGit string, s prep, phase fun
 	return nil
 }
 
-// finish unlocks the worktree, then runs post-checkout with the arguments
-// `git worktree add` gives it, from the hooks the caller's Git finds (a
-// relative core.hooksPath names the caller's worktree, where the new one may
-// lack the hook).
+// finish unlocks the complete worktree, as Git does before its hook, even
+// when creation is being interrupted, then runs post-checkout with the
+// arguments `git worktree add` gives it, from the hooks the caller's Git
+// finds (a relative core.hooksPath names the caller's worktree, where the new
+// one may lack the hook). Passing that path is visible to the hook, in its
+// configuration.
 func (r *Repo) finish(ctx context.Context, dest string, s prep, phase func(string)) error {
-	if _, err := git(ctx, r.dir, "worktree", "unlock", dest); err != nil {
-		return err
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	if _, err := git(unlockCtx, r.dir, "worktree", "unlock", dest); err != nil {
+		fmt.Fprintf(r.stderr, "gwt: warning: %s stays locked: %v\n", dest, err)
 	}
 	hook := s.opts
 	if here, err := git(ctx, dest, "rev-parse", "--path-format=absolute", "--git-path", "hooks"); err != nil || here != s.hooks {
@@ -316,9 +326,19 @@ func readConfig(ctx context.Context, dir string) (gitConfig, error) {
 	return c, nil
 }
 
-// same reports whether two contexts read the same value for every key.
+// same reports whether two contexts read the same value for every key but a
+// branch's: registering a tracked branch writes its branch.<name>.* keys, and
+// none of those reaches a checkout.
 func (c gitConfig) same(o gitConfig) bool {
-	return maps.Equal(c.value, o.value) && maps.Equal(c.bare, o.bare)
+	for _, pair := range [][2]gitConfig{{c, o}, {o, c}} {
+		a, b := pair[0], pair[1]
+		for k, v := range a.value {
+			if w, ok := b.value[k]; !strings.HasPrefix(k, "branch.") && (!ok || w != v || a.bare[k] != b.bare[k]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (c gitConfig) get(key string) (string, bool) {
@@ -361,10 +381,11 @@ func (c gitConfig) on(key string, def bool) bool {
 //     edit only through the mtime, and a clone keeps an old one;
 //   - an index format or flags Git would write and gwt's index does not
 //     (index.version, feature.manyFiles, core.ignoreStat);
-//   - a smudge or process filter other than Git LFS's own, since Git runs it
-//     with the clones already beside it, which plain creation has not yet
-//     written, and a driver named set, unset or unspecified, which check-attr
-//     prints the same as those states.
+//   - a smudge or process filter other than Git LFS's own, as `git lfs
+//     install` writes it (lfsCommands), since Git runs it with the clones
+//     already beside it, which plain creation has not yet written, and a
+//     driver named set, unset or unspecified, which check-attr prints the
+//     same as those states.
 func (c gitConfig) refusal() error {
 	if v, set := c.get("core.autocrlf"); set && !strings.EqualFold(v, "input") && c.on("core.autocrlf", false) {
 		return errCloneUnsupported
@@ -392,11 +413,20 @@ func (c gitConfig) refusal() error {
 		if name == "set" || name == "unset" || name == "unspecified" {
 			return errCloneUnsupported
 		}
-		if (kind == "smudge" || kind == "process") && !(name == "lfs" && strings.HasPrefix(value, "git-lfs ")) {
+		if (kind == "smudge" || kind == "process") && !(name == "lfs" && lfsCommands[value]) {
 			return errCloneUnsupported
 		}
 	}
 	return nil
+}
+
+// lfsCommands are the filter commands `git lfs install` writes, with and
+// without --skip-smudge: Git LFS's smudge reads no sibling file.
+var lfsCommands = map[string]bool{
+	"git-lfs smudge -- %f":          true,
+	"git-lfs smudge --skip -- %f":   true,
+	"git-lfs filter-process":        true,
+	"git-lfs filter-process --skip": true,
 }
 
 // filterDriver splits filter.<name>.<kind>.

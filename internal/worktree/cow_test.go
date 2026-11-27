@@ -247,7 +247,7 @@ func TestClonedWorktreeEqualsPlain(t *testing.T) {
 	if out := f.mustGit(cloned, "status", "--porcelain"); out != "" {
 		t.Fatalf("status: %q", out)
 	}
-	if strings.Contains(f.mustGit(f.dir, "worktree", "list", "--porcelain"), "locked") {
+	if strings.Contains(f.mustGit(f.dir, "worktree", "list", "--porcelain"), "\nlocked") {
 		t.Fatal("a created worktree stayed locked")
 	}
 }
@@ -401,6 +401,8 @@ func TestClonedWorktreeRefusesConfigItCannotReproduce(t *testing.T) {
 		"a driver named unspecified":   {"filter.unspecified.smudge", "false"},
 		"a driver named unset":         {"filter.unset.smudge", "cat"},
 		"a custom smudge":              {"filter.stamp.smudge", "cat"},
+		"a command under the lfs name": {"filter.lfs.smudge", "git-lfs version >/dev/null; cat"},
+		"GIT_INDEX_VERSION":            {"env", "GIT_INDEX_VERSION=4"},
 		"autocrlf input still clones?": {"core.autocrlf", "input"},
 		"a bare autocrlf key":          {"core.autocrlf", ""},
 		"a replace ref":                {"replace", ""},
@@ -417,6 +419,9 @@ func TestClonedWorktreeRefusesConfigItCannotReproduce(t *testing.T) {
 				f.mustGit(f.dir, "replace", old, f.mustGit(f.dir, "hash-object", "-w", filepath.Join(f.home, "replacement")))
 			case kv[0] == "sparse":
 				f.mustGit(f.dir, "sparse-checkout", "set", "deep/d0")
+			case kv[0] == "env":
+				name, value, _ := strings.Cut(kv[1], "=")
+				t.Setenv(name, value)
 			case kv[1] == "":
 				data, _ := os.ReadFile(filepath.Join(f.r.common, "config"))
 				write(t, filepath.Join(f.r.common, "config"), string(data)+"[core]\n\tautocrlf\n", 0o644)
@@ -697,12 +702,16 @@ func TestClonedWorktreeRunsTheCallersHook(t *testing.T) {
 	write(t, filepath.Join(f.dir, ".gitignore"), ".hooks/\n", 0o644)
 	f.fileTree()
 	logFile := filepath.Join(f.home, "hook.log")
-	write(t, filepath.Join(f.dir, ".hooks", "post-checkout"), "#!/bin/sh\necho \"ran in $(pwd -P)\" >> \""+logFile+"\"\n", 0o755)
+	write(t, filepath.Join(f.dir, ".hooks", "post-checkout"), "#!/bin/sh\necho \"ran in $(pwd -P) hooksPath $(git config --get core.hooksPath)\" >> \""+logFile+"\"\n", 0o755)
 	f.mustGit(f.dir, "config", "core.hooksPath", ".hooks")
 	f.traced()
 	plain, cloned := f.plainAndCloned("relative-hooks", "main")
 	data, _ := os.ReadFile(logFile)
-	if want := "ran in " + canonical(plain) + "\nran in " + canonical(cloned) + "\n"; string(data) != want {
+	// The hook sees the path it was found by: relative under plain creation,
+	// the caller's absolute one under cloning (cow.go names the difference).
+	want := "ran in " + canonical(plain) + " hooksPath .hooks\n" +
+		"ran in " + canonical(cloned) + " hooksPath " + canonical(filepath.Join(f.dir, ".hooks")) + "\n"
+	if string(data) != want {
 		t.Fatalf("hook runs:\n%s\nwant:\n%s", data, want)
 	}
 	if !f.cloned() {
@@ -793,10 +802,19 @@ func TestClonedWorktreeLeavesSubmodulesToGit(t *testing.T) {
 	needClones(t)
 	f := setup(t)
 	f.fileTree()
-	f.mustGit(f.dir, "update-index", "--add", "--cacheinfo", "160000,"+f.mustGit(f.dir, "rev-parse", "HEAD")+",deep/d0/sub")
+	// Main holds the submodule checked out, a repository of its own.
+	sub := filepath.Join(f.dir, "deep", "d0", "sub")
+	f.mustGit(f.home, "init", "-q", "-b", "main", sub)
+	write(t, filepath.Join(sub, "inner.txt"), strings.Repeat("inner", 4096), 0o644)
+	f.mustGit(sub, "add", "-A")
+	f.mustGit(sub, "commit", "-qm", "inner")
+	f.mustGit(f.dir, "update-index", "--add", "--cacheinfo", "160000,"+f.mustGit(sub, "rev-parse", "HEAD")+",deep/d0/sub")
 	f.mustGit(f.dir, "commit", "-qm", "a submodule")
+	f.traced()
 	plain, cloned := f.plainAndCloned("submodule", "main")
 	sameShape(t, plain, cloned)
+	// deep and deep/d0 hold the submodule, so they are not cloned whole.
+	f.planned(4) // bin, deep/d1, deep/d2, deep/d3
 }
 
 // /bin/ls reads the ACL probe: a GNU ls first on PATH, which lacks -e, does not
@@ -894,7 +912,7 @@ clean)
 	oid=$(shasum -a 256 "$t" | cut -d' ' -f1)
 	size=$(wc -c < "$t" | tr -d ' ')
 	d="$store/$(echo "$oid" | cut -c1-2)/$(echo "$oid" | cut -c3-4)"
-	mkdir -p "$d"; cp "$t" "$d/$oid"
+	mkdir -p "$d"; [ -f "$d/$oid" ] || cp "$t" "$d/$oid"   # git-lfs keeps an object it has
 	printf 'version https://git-lfs.github.com/spec/v1\noid sha256:%s\nsize %s\n' "$oid" "$size" ;;
 esac
 `, 0o755)
@@ -1113,6 +1131,34 @@ func TestInheritedACLsAreNotCloned(t *testing.T) {
 	}
 }
 
+// An existing empty destination's own inheritable ACL reaches what Git
+// writes in it, so creation into it does not clone either.
+func TestAnEmptyDestinationsACLIsNotCloned(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	f.fileTree()
+	for _, name := range []string{"acl-dest-plain", "acl-dest"} {
+		dest := filepath.Join(f.r.root, name)
+		if err := os.MkdirAll(dest, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		f.mustRun("chmod", "+a", "group:everyone allow read,file_inherit,directory_inherit", dest)
+	}
+	f.traced()
+	plain, cloned := f.plainAndCloned("acl-dest", "main")
+	if f.cloned() {
+		t.Fatalf("cloned under the destination's ACL:\n%s", f.log.String())
+	}
+	acl := func(dir string) string {
+		out := f.mustRun("ls", "-le", filepath.Join(dir, "deep", "d0", "f0.txt"))
+		_, entries, _ := strings.Cut(out, "\n")
+		return entries
+	}
+	if acl(plain) == "" || acl(cloned) != acl(plain) {
+		t.Fatalf("ACL %q, plain %q", acl(cloned), acl(plain))
+	}
+}
+
 // reconcile removes what the target lacks inside a directory cloned whole,
 // or wants as a symlink, and gives directories Git's mode.
 func TestReconcileRemovesWhatTheTargetLacks(t *testing.T) {
@@ -1200,5 +1246,89 @@ func TestLFSPointersSkipsLargeBlobs(t *testing.T) {
 	got, err := lfsPointers(context.Background(), filepath.Join(t.TempDir(), "missing"), dst, []string{"a.bin"})
 	if err != nil || len(got) != 0 {
 		t.Fatalf("%v %v", got, err)
+	}
+}
+
+// A local branch is checked out by its own commit, even where a tag of the
+// same name points elsewhere: the attributes come from the branch.
+func TestClonedWorktreeChecksOutTheBranchNotATag(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	f.fileTree()
+	write(t, filepath.Join(f.dir, ".gitattributes"), "deep/** text eol=crlf\n", 0o644)
+	f.commitAll("CRLF")
+	f.rerender()
+	f.mustGit(f.dir, "branch", "v1")
+	f.mustGit(f.dir, "branch", "v1-plain")
+	write(t, filepath.Join(f.dir, ".gitattributes"), "deep/** text eol=lf\n", 0o644)
+	f.commitAll("LF")
+	f.rerender()
+	f.mustGit(f.dir, "tag", "v1")
+	f.mustGit(f.dir, "tag", "v1-plain")
+	f.cloning(false)
+	plain := f.create(CreateOptions{Branch: "v1-plain"}).Path
+	f.cloning(true)
+	f.traced()
+	cloned := f.create(CreateOptions{Branch: "v1"}).Path
+	sameShape(t, plain, cloned)
+	if !f.cloned() {
+		t.Fatalf("did not clone:\n%s", f.log.String())
+	}
+}
+
+// Checking out a remote branch writes its tracking configuration as it
+// registers the worktree; that is no reason to give up cloning.
+func TestClonedWorktreeTracksARemoteBranch(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	f.fileTree()
+	remoteFixture(t, f)
+	for _, name := range []string{"from-remote", "from-remote-plain"} {
+		f.mustGit(f.dir, "push", "-q", "origin", "main:refs/heads/"+name)
+	}
+	f.mustGit(f.dir, "fetch", "-q", "origin")
+	f.traced()
+	f.cloning(false)
+	plain := f.create(CreateOptions{Branch: "from-remote-plain", NoFetch: true}).Path
+	f.cloning(true)
+	cloned := f.create(CreateOptions{Branch: "from-remote", NoFetch: true}).Path
+	sameShape(t, plain, cloned)
+	f.shares(plain, cloned, "deep/d0/big.bin")
+	if strings.Contains(f.log.String(), "warning") {
+		t.Fatalf("warned:\n%s", f.log.String())
+	}
+}
+
+// cancelOn cancels when the trace reaches a step.
+type cancelOn struct {
+	step   string
+	cancel func()
+}
+
+func (c cancelOn) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), c.step) {
+		c.cancel()
+	}
+	return len(b), nil
+}
+
+// Interrupted once Git's checkout is done, creation leaves the complete
+// worktree unlocked, as `git worktree add` does once it reaches its hook.
+func TestInterruptedAfterTheCheckoutLeavesItUnlocked(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	f.fileTree()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cloneTrace = cancelOn{step: "reset --hard", cancel: cancel}
+	t.Cleanup(func() { cloneTrace = nil })
+	f.r.Create(ctx, CreateOptions{Branch: "interrupted", Base: "main", NonInteractive: true})
+	dest := filepath.Join(f.r.root, "interrupted")
+	list := f.mustGit(f.dir, "worktree", "list", "--porcelain")
+	if !f.exists(dest) || !strings.Contains(list, dest) {
+		t.Fatal("removed a complete checkout")
+	}
+	if strings.Contains(list, "\nlocked") {
+		t.Fatalf("left it locked:\n%s", list)
 	}
 }
