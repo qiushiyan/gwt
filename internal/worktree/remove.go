@@ -125,7 +125,7 @@ func (m *remover) remove(ctx context.Context, res *Removal, slot int) error {
 	if w != nil {
 		res.Path, res.Branch, tip = w.Path, w.Branch, w.Head
 		if !w.Prunable {
-			probe(ctx, w)
+			probe(ctx, w, true)
 		}
 	} else {
 		res.Branch = res.Target
@@ -242,7 +242,7 @@ func (m *remover) recheck(ctx context.Context, w *Worktree, branch, tip string) 
 	if w == nil || w.Prunable {
 		return nil
 	}
-	probe(ctx, w)
+	probe(ctx, w, true)
 	if err := w.refusal(m.o); err != nil && !errors.Is(err, errUnmerged) {
 		return err
 	}

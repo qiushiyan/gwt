@@ -579,3 +579,50 @@ func TestRemoveSeesEditsAStatConfigHides(t *testing.T) {
 		})
 	}
 }
+
+// Apple's Git compares ctime in whole seconds: an edit in the second Git last
+// recorded a file, keeping its size and restoring its mtime, leaves every stat
+// field Git compares as it was, under any configuration. Removal still sees
+// it, and keeps it in the recovery ref.
+func TestRemoveSeesAnEditInTheSecondGitRecorded(t *testing.T) {
+	f := setup(t)
+	write(t, filepath.Join(f.dir, "notes.txt"), "draft one\n", 0644)
+	f.mustGit(f.dir, "add", "notes.txt")
+	f.mustGit(f.dir, "commit", "-qm", "notes")
+	x := f.create(CreateOptions{Branch: "same-second"})
+	p := filepath.Join(x.Path, "notes.txt")
+	old := time.Now().Add(-time.Hour)
+	for attempt := 0; ; attempt++ {
+		// Everything below lands in one second; retry if it straddles one.
+		time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+		start := time.Now().Unix()
+		write(t, p, "draft one\n", 0644)
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		f.mustGit(x.Path, "update-index", "--really-refresh")
+		write(t, p, "draft two\n", 0644)
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+		if time.Now().Unix() == start {
+			break
+		}
+		if attempt == 3 {
+			t.Skip("could not fit the edit into one second")
+		}
+	}
+	if out := f.mustGit(x.Path, "status", "--porcelain"); out != "" {
+		t.Fatalf("the fixture no longer hides the edit from plain status: %q", out)
+	}
+	if _, err := remove1(f.r, "same-second", RemoveOptions{KeepBranch: true}); err == nil || !f.exists(x.Path) {
+		t.Fatalf("removed a checkout holding an edit: %v", err)
+	}
+	result, err := remove1(f.r, "same-second", RemoveOptions{KeepBranch: true, DiscardDirty: true})
+	if err != nil || result.RecoveryRef == "" {
+		t.Fatalf("%+v %v", result, err)
+	}
+	if got := f.mustGit(f.dir, "show", result.RecoveryRef+":notes.txt"); got != "draft two" {
+		t.Fatalf("recovery ref holds %q", got)
+	}
+}

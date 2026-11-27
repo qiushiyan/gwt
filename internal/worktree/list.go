@@ -2,10 +2,21 @@ package worktree
 
 import (
 	"context"
+	"crypto/sha1"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"hash"
+	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"golang.org/x/sys/unix"
 )
 
 // parallel runs fn(0..n-1) on at most one worker per CPU. Every probe is a Git
@@ -75,7 +86,7 @@ func (r *Repo) List(ctx context.Context, refresh bool) (Listing, error) {
 	parallel(len(list), func(i int) {
 		w := &list[i]
 		// An unreadable status leaves the verdict unknown too.
-		if !w.Prunable && !probe(ctx, w) {
+		if !w.Prunable && !probe(ctx, w, false) {
 			return
 		}
 		if w.Branch != "" && w.Head != "" {
@@ -144,38 +155,181 @@ func (r *Repo) registered(ctx context.Context) ([]Worktree, error) {
 	return list, nil
 }
 
-// probe reads a checkout's dirt. Edits hidden by an assume-unchanged or
-// skip-worktree flag count, since status cannot see them and removal would
-// discard them. So do edits a ctime-blind configuration hides: status runs
-// with every stat field Git checks (fullStatCheck). A failed probe marks the
-// worktree dirty, records the error, and returns false.
-func probe(ctx context.Context, w *Worktree) bool {
+// probe reads a checkout's dirt: what status reports, with every stat field
+// Git checks whatever the repository configures (fullStatCheck), and entries
+// an assume-unchanged or skip-worktree flag hides from it. With hidden set it
+// also finds the edits no stat comparison of Git's sees (hiddenEdit): removal
+// needs that before it discards anything, and a listing does not pay for it
+// (the lstats took planlab's 23-checkout list from 0.9s to 1.4s), so for such
+// an edit removal refuses a checkout list calls removable. A failed probe
+// marks the worktree dirty, records the error, and returns false.
+func probe(ctx context.Context, w *Worktree, hidden bool) bool {
 	status, err := git(ctx, w.Path, append(fullStatCheck, "--no-optional-locks", "status", "--porcelain")...)
-	var flags string
+	args := []string{"--no-optional-locks", "ls-files", "-v", "-z"}
+	if hidden {
+		args = append(args, "-s", "--debug")
+	}
+	var entries []indexEntry
 	if err == nil {
-		flags, err = git(ctx, w.Path, "ls-files", "-v", "-z")
+		var out []byte
+		out, err = gitInput(ctx, w.Path, nil, args...)
+		entries = parseIndex(out, hidden)
+	}
+	w.Dirty = status != ""
+	for _, e := range entries {
+		if e.tag == 'S' || ('a' <= e.tag && e.tag <= 'z') {
+			w.Dirty = true
+			break
+		}
+	}
+	if err == nil && hidden && !w.Dirty {
+		w.Dirty, err = hiddenEdit(ctx, w.Path, entries)
 	}
 	if err != nil {
 		w.Dirty, w.Error = true, err.Error()
 		return false
 	}
-	w.Dirty = status != ""
-	for entry := range strings.SplitSeq(flags, "\x00") {
-		if entry != "" && (entry[0] == 'S' || ('a' <= entry[0] && entry[0] <= 'z')) {
-			w.Dirty = true
-			break
+	return true
+}
+
+// indexEntry is what `ls-files -v -s --debug` prints of one entry: its
+// flag tag, mode, object, stage, path, and the stat data Git recorded.
+type indexEntry struct {
+	tag                   byte
+	mode, id, stage, path string
+	ctimeSec, ctimeNsec   int64
+	mtimeSec              int64
+	size                  uint32
+}
+
+// parseIndex reads `ls-files -v -z`, each entry a NUL-terminated
+// "<tag> <path>", or with stat set `ls-files -v -s --debug -z`, each
+// "<tag> <mode> <id> <stage>\t<path>" and five lines of stat data after it.
+func parseIndex(out []byte, stat bool) []indexEntry {
+	chunks := strings.Split(string(out), "\x00")
+	var entries []indexEntry
+	if !stat {
+		for _, c := range chunks {
+			if len(c) > 2 {
+				entries = append(entries, indexEntry{tag: c[0], path: c[2:]})
+			}
+		}
+		return entries
+	}
+	for i := 0; i+1 < len(chunks); i++ {
+		head := chunks[i]
+		if i > 0 {
+			// The previous entry's five stat lines precede this header.
+			parts := strings.SplitN(head, "\n", 6)
+			if len(parts) < 6 {
+				break
+			}
+			head = parts[5]
+		}
+		meta, path, _ := strings.Cut(head, "\t")
+		f := strings.Fields(meta)
+		if len(f) != 4 || len(f[0]) != 1 {
+			continue
+		}
+		e := indexEntry{tag: f[0][0], mode: f[1], id: f[2], stage: f[3], path: path}
+		lines := strings.SplitN(chunks[i+1], "\n", 6)
+		for _, line := range lines[:min(5, len(lines))] {
+			for field := range strings.SplitSeq(strings.TrimSpace(line), "\t") {
+				key, value, _ := strings.Cut(field, ": ")
+				sec, nsec, _ := strings.Cut(value, ":")
+				n, _ := strconv.ParseInt(sec, 10, 64)
+				switch key {
+				case "ctime":
+					e.ctimeSec = n
+					e.ctimeNsec, _ = strconv.ParseInt(nsec, 10, 64)
+				case "mtime":
+					e.mtimeSec = n
+				case "size":
+					e.size = uint32(n)
+				}
+			}
+		}
+		entries = append(entries, e)
+	}
+	return entries
+}
+
+// hiddenEdit reports whether a tracked file's content differs from its index
+// entry where Git's stat comparison says it cannot. Git records a file's
+// ctime to the nanosecond, but Apple's build compares whole seconds, and
+// core.trustctime=false or core.checkStat=minimal compare none of it: an edit
+// that keeps the size and restores the mtime then looks clean, and removal
+// would discard it without a recovery ref. Any write moves the ctime, so each
+// file whose ctime moved while its mtime second and size did not is hashed as
+// Git hashes it (filters included) and compared with its entry.
+func hiddenEdit(ctx context.Context, dir string, entries []indexEntry) (bool, error) {
+	suspect := make([]bool, len(entries))
+	var differs atomic.Bool
+	const chunk = 512 // one hand-off per chunk: a channel send per file cost more than its lstat
+	parallel((len(entries)+chunk-1)/chunk, func(c int) {
+		for i := c * chunk; i < min((c+1)*chunk, len(entries)); i++ {
+			e := entries[i]
+			if e.stage != "0" || e.mode != "100644" && e.mode != "100755" && e.mode != "120000" {
+				continue
+			}
+			path := dir + "/" + e.path
+			var st unix.Stat_t
+			if unix.Lstat(path, &st) != nil {
+				continue // status reports a missing file
+			}
+			if st.Ctim.Sec == e.ctimeSec && st.Ctim.Nsec == e.ctimeNsec || st.Mtim.Sec != e.mtimeSec || uint32(st.Size) != e.size {
+				continue // unchanged, or changed where Git looks
+			}
+			if e.mode != "120000" {
+				suspect[i] = true
+				continue
+			}
+			// A symlink's blob is its target, stored as it is.
+			target, err := os.Readlink(path)
+			if err != nil || objectID(len(e.id)/2, []byte(target)) != e.id {
+				differs.Store(true)
+			}
+		}
+	})
+	if differs.Load() {
+		return true, nil
+	}
+	var paths, ids []string
+	for i, e := range entries {
+		if suspect[i] {
+			if strings.Contains(e.path, "\n") {
+				return true, nil // hash-object reads paths by line
+			}
+			paths, ids = append(paths, e.path), append(ids, e.id)
 		}
 	}
-	return true
+	if len(paths) == 0 {
+		return false, nil
+	}
+	out, err := gitInput(ctx, dir, []byte(strings.Join(paths, "\n")+"\n"), "hash-object", "--stdin-paths")
+	if err != nil {
+		return false, err
+	}
+	return !slices.Equal(strings.Fields(string(out)), ids), nil
 }
 
 // fullStatCheck has status compare a file's ctime and its finer stat fields
 // whatever the repository configures. With core.trustctime false or
-// core.checkStat minimal, an edit that keeps the size and mtime looks clean,
-// and removal would discard it without a recovery ref; any write changes a
-// file's ctime, so with these a ctime that moved costs a rehash, never a
-// false verdict either way.
+// core.checkStat minimal, an edit that keeps the size and mtime looks clean;
+// any write changes a file's ctime, so with these a ctime that moved costs a
+// rehash, never a false verdict either way.
 var fullStatCheck = []string{"-c", "core.trustctime=true", "-c", "core.checkStat=default"}
+
+// objectID is the Git blob id of data, in the repository's hash.
+func objectID(size int, data []byte) string {
+	var h hash.Hash = sha1.New()
+	if size == sha256.Size {
+		h = sha256.New()
+	}
+	fmt.Fprintf(h, "blob %d\x00", len(data))
+	h.Write(data)
+	return hex.EncodeToString(h.Sum(nil))
+}
 
 // canonical compares paths through symlinks (macOS /tmp is /private/tmp).
 func canonical(p string) string {
