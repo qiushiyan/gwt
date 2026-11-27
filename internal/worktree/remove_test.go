@@ -531,3 +531,51 @@ func TestRemovePrunableRegistration(t *testing.T) {
 		t.Fatal("registration remains")
 	}
 }
+
+// An edit that keeps a file's size and mtime is invisible to a status that
+// trusts neither ctime nor the finer stat fields, as core.trustctime=false
+// and core.checkStat=minimal configure it. Removal reads dirt with every
+// field Git can check, so such an edit still refuses removal, and
+// --discard-dirty still keeps it.
+func TestRemoveSeesEditsAStatConfigHides(t *testing.T) {
+	for name, kv := range map[string][2]string{
+		"trustctime off":    {"core.trustctime", "false"},
+		"checkStat minimal": {"core.checkStat", "minimal"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := setup(t)
+			write(t, filepath.Join(f.dir, "notes.txt"), "draft one\n", 0644)
+			f.mustGit(f.dir, "add", "notes.txt")
+			f.mustGit(f.dir, "commit", "-qm", "notes")
+			f.mustGit(f.dir, "config", kv[0], kv[1])
+			x := f.create(CreateOptions{Branch: "quiet-edit"})
+			p := filepath.Join(x.Path, "notes.txt")
+			// The index records the file as it is now, and the edit lands in a
+			// later second, so only the content and ctime tell them apart.
+			time.Sleep(1100 * time.Millisecond)
+			f.mustGit(x.Path, "update-index", "--really-refresh")
+			time.Sleep(time.Until(time.Now().Truncate(time.Second).Add(time.Second)))
+			info, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(t, p, "draft two\n", 0644)
+			if err := os.Chtimes(p, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if out := f.mustGit(x.Path, "status", "--porcelain"); out != "" {
+				t.Fatalf("the fixture no longer hides the edit from plain status: %q", out)
+			}
+			if _, err := remove1(f.r, "quiet-edit", RemoveOptions{KeepBranch: true}); err == nil || !f.exists(x.Path) {
+				t.Fatalf("removed a checkout holding an edit: %v", err)
+			}
+			result, err := remove1(f.r, "quiet-edit", RemoveOptions{KeepBranch: true, DiscardDirty: true})
+			if err != nil || result.RecoveryRef == "" {
+				t.Fatalf("%+v %v", result, err)
+			}
+			if got := f.mustGit(f.dir, "show", result.RecoveryRef+":notes.txt"); got != "draft two" {
+				t.Fatalf("recovery ref holds %q", got)
+			}
+		})
+	}
+}

@@ -146,10 +146,11 @@ func (r *Repo) registered(ctx context.Context) ([]Worktree, error) {
 
 // probe reads a checkout's dirt. Edits hidden by an assume-unchanged or
 // skip-worktree flag count, since status cannot see them and removal would
-// discard them. A failed probe marks the worktree dirty, records the error,
-// and returns false.
+// discard them. So do edits a ctime-blind configuration hides: status runs
+// with every stat field Git checks (fullStatCheck). A failed probe marks the
+// worktree dirty, records the error, and returns false.
 func probe(ctx context.Context, w *Worktree) bool {
-	status, err := git(ctx, w.Path, "--no-optional-locks", "status", "--porcelain")
+	status, err := git(ctx, w.Path, append(fullStatCheck, "--no-optional-locks", "status", "--porcelain")...)
 	var flags string
 	if err == nil {
 		flags, err = git(ctx, w.Path, "ls-files", "-v", "-z")
@@ -167,6 +168,14 @@ func probe(ctx context.Context, w *Worktree) bool {
 	}
 	return true
 }
+
+// fullStatCheck has status compare a file's ctime and its finer stat fields
+// whatever the repository configures. With core.trustctime false or
+// core.checkStat minimal, an edit that keeps the size and mtime looks clean,
+// and removal would discard it without a recovery ref; any write changes a
+// file's ctime, so with these a ctime that moved costs a rehash, never a
+// false verdict either way.
+var fullStatCheck = []string{"-c", "core.trustctime=true", "-c", "core.checkStat=default"}
 
 // canonical compares paths through symlinks (macOS /tmp is /private/tmp).
 func canonical(p string) string {
