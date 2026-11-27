@@ -279,8 +279,11 @@ func (m *remover) find(ctx context.Context, target string) (*Worktree, error) {
 	return found, nil
 }
 
-// judge reports whether tip is merged into the trunk, refreshed when stale, so
-// a PR squash-merged on GitHub minutes ago counts without a manual fetch.
+// judge reports whether tip is merged into the trunk, so a PR squash-merged on
+// GitHub seconds ago counts without a manual fetch. The trunk is fetched first
+// when stale, and once more before an unmerged verdict stands unless this
+// batch has fetched it: a fetch within fetch.max_age predates a merge that
+// landed after it. A fetch that failed is not retried within the batch.
 func (m *remover) judge(ctx context.Context, tip string) (bool, error) {
 	if m.trunk == nil {
 		t, err := m.r.Trunk(ctx, true)
@@ -289,7 +292,19 @@ func (m *remover) judge(ctx context.Context, tip string) (bool, error) {
 		}
 		m.trunk = &t
 	}
-	return m.r.merged(ctx, m.memo, tip, m.trunk.Commit)
+	merged, err := m.r.merged(ctx, m.memo, tip, m.trunk.Commit)
+	if err != nil || merged || m.trunk.Remote == "" || m.trunk.Fetched || m.trunk.FetchError != "" {
+		return merged, err
+	}
+	t, err := m.r.fetchTrunk(ctx, *m.trunk)
+	if err != nil {
+		return false, err
+	}
+	m.trunk = &t
+	if !t.Fetched {
+		return false, nil
+	}
+	return m.r.merged(ctx, m.memo, tip, t.Commit)
 }
 
 func (m *remover) unmerged(branch, tip string) error {

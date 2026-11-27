@@ -82,10 +82,17 @@ func (r *Repo) Trunk(ctx context.Context, refresh bool) (Trunk, error) {
 	if !refresh || !t.Stale {
 		return t, nil
 	}
+	return r.fetchTrunk(ctx, t)
+}
+
+// fetchTrunk fetches the remote trunk t names, bounded by fetch.timeout, and
+// resolves the trunk again; a failed fetch warns and returns t with FetchError
+// set.
+func (r *Repo) fetchTrunk(ctx context.Context, t Trunk) (Trunk, error) {
 	fetchCtx, cancel := context.WithTimeout(ctx, r.config.Fetch.Timeout)
 	// From the main checkout: FETCH_HEAD is per-worktree, and fetchStale reads
 	// the main checkout's (the shared Git directory's) copy.
-	_, err = git(fetchCtx, r.main, "fetch", "--quiet", "--", t.Remote)
+	_, err := git(fetchCtx, r.main, "fetch", "--quiet", "--", t.Remote)
 	cancel()
 	if err != nil {
 		t.FetchError = err.Error()

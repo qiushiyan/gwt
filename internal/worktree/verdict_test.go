@@ -91,6 +91,44 @@ func TestStaleTrunkIsRefreshed(t *testing.T) {
 	}
 }
 
+// A fetch within fetch.max_age says nothing about a merge that landed after
+// it, and a closeout removes a branch seconds after its PR merges: removal
+// fetches once more before an unmerged verdict stands. Work the trunk does not
+// hold is still refused, against the trunk that fetch brought.
+func TestRemoveFetchesBeforeRefusingUnmerged(t *testing.T) {
+	f := setup(t)
+	_, upstream := remoteFixture(t, f)
+	for _, branch := range []string{"shipped", "open"} {
+		x := f.create(CreateOptions{Branch: branch, Base: "origin/develop", NoFetch: true})
+		write(t, filepath.Join(x.Path, branch), branch+"\n", 0644)
+		f.mustGit(x.Path, "add", branch)
+		f.mustGit(x.Path, "commit", "-qm", branch)
+	}
+	f.mustGit(f.dir, "fetch", "-q", "origin")
+	write(t, filepath.Join(upstream, "shipped"), "shipped\n", 0644)
+	f.mustGit(upstream, "add", "shipped")
+	f.mustGit(upstream, "commit", "-qm", "Shipped (#2)")
+	f.mustGit(upstream, "push", "-q", "origin", "develop")
+	merge := f.mustGit(upstream, "rev-parse", "HEAD")
+
+	l, err := f.r.List(context.Background(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := byBranch(t, l)["shipped"]; w.Merged == nil || *w.Merged || l.Trunk.Stale {
+		t.Fatalf("want a fresh-looking trunk from before the merge: %+v %+v", l.Trunk, w)
+	}
+
+	result, err := remove1(f.r, "shipped", RemoveOptions{})
+	if err != nil || !result.WorktreeRemoved || !result.BranchDeleted {
+		t.Fatalf("%+v %v", result, err)
+	}
+	result, err = remove1(f.r, "open", RemoveOptions{})
+	if err == nil || result.WorktreeRemoved || !strings.Contains(err.Error(), "origin/develop ("+merge[:12]+")") {
+		t.Fatalf("%+v %v", result, err)
+	}
+}
+
 // A branch whose commits cancel out has no patch to match; an empty net diff
 // must not read as "already applied".
 func TestNoNetChangeIsNotMerged(t *testing.T) {

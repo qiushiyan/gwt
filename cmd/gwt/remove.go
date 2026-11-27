@@ -29,8 +29,9 @@ Always refused: the main checkout, the one you are in, a locked one, and one tha
 holds another worktree. Refused unless --discard-dirty: uncommitted, untracked or
 index-hidden changes, or a status that cannot be read. Refused unless --force or
 --keep-branch: a branch not merged into the trunk, judged after fetching a stale
-remote trunk as described below. gwt list's removable applies the same rules to
-the cached refs. A target whose commit or changes moved while gwt checked it is
+remote trunk as described below, and fetched once more before the refusal
+stands, so a merge made moments ago counts. gwt list's removable applies the
+same rules to the cached refs. A target whose commit or changes moved while gwt checked it is
 refused; stop any process still working in a checkout before removing it.
 
 Nothing is discarded without a recovery ref, refs/wt-trash/<batch>/<n>-<name>

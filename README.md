@@ -244,8 +244,11 @@ whose ctime moved while its mtime second and size did not, since Apple's Git
 compares ctime in whole seconds (`TestRemoveSeesAnEditInTheSecondGitRecorded`).
 `list` skips that hashing, which costs an lstat of every file in every
 checkout, so for such an edit removal refuses what `list` calls removable. Without `--force`, a branch that removal deletes must be merged into the
-trunk by the verdict above; removal refreshes a stale remote trunk first, so a
-PR squash-merged on GitHub minutes ago counts. `--keep-branch` removes only the
+trunk by the verdict above; removal refreshes a stale remote trunk first, and
+fetches it once more before an unmerged verdict stands, since a fetch within
+`fetch.max_age` can predate a merge made seconds ago
+(`TestRemoveFetchesBeforeRefusingUnmerged`), so a closeout right after a PR's
+squash merge removes its branch. `--keep-branch` removes only the
 checkout. `--expect-head` refuses unless the single target is still at that
 commit, which closes the race between deciding and removing (brief's closeout
 and the clean-worktrees runner pass the commit they judged). The verdict can
