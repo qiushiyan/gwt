@@ -19,7 +19,20 @@ func git(ctx context.Context, dir string, args ...string) (string, error) {
 
 // gitEnv is git with extra environment, e.g. a scratch GIT_INDEX_FILE.
 func gitEnv(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	out, err := run(ctx, dir, env, nil, args...)
+	return strings.TrimSuffix(string(out), "\n"), err
+}
+
+// gitInput is git with stdin, returning stdout byte for byte.
+func gitInput(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {
+	return run(ctx, dir, nil, stdin, args...)
+}
+
+func run(ctx context.Context, dir string, env []string, stdin []byte, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
+	if stdin != nil {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GCM_INTERACTIVE=never"), env...)
 	if os.Getenv("GIT_SSH_COMMAND") == "" && os.Getenv("GIT_SSH") == "" {
@@ -48,9 +61,9 @@ func gitEnv(ctx context.Context, dir string, env []string, args ...string) (stri
 			}
 		}
 		if ctx.Err() != nil {
-			return "", fmt.Errorf("git %s: %w", name, ctx.Err())
+			return nil, fmt.Errorf("git %s: %w", name, ctx.Err())
 		}
-		return "", fmt.Errorf("git %s: %w: %s", name, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("git %s: %w: %s", name, err, strings.TrimSpace(stderr.String()))
 	}
-	return strings.TrimSuffix(stdout.String(), "\n"), nil
+	return stdout.Bytes(), nil
 }

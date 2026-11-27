@@ -2,6 +2,7 @@ package worktree
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -166,7 +167,7 @@ func (r *Repo) Create(ctx context.Context, o CreateOptions) (Result, error) {
 	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
 		return Result{}, err
 	}
-	if _, err := git(ctx, r.dir, append(r.parallelCheckout(ctx), args...)...); err != nil {
+	if err := r.checkout(ctx, dest, args); err != nil {
 		return Result{}, err
 	}
 	// Seeding is best-effort after creation. Report the existing worktree even
@@ -181,6 +182,62 @@ func (r *Repo) Create(ctx context.Context, o CreateOptions) (Result, error) {
 		fmt.Fprintf(r.stderr, "gwt: copied %d item(s) from main\n", result.Copied)
 	}
 	return result, nil
+}
+
+// checkout registers the new worktree and writes its files. In a checkout of
+// at least cloneMinFiles on a volume that clones, the files that already hold
+// what Git would write start as clones of a source checkout's (cow.go);
+// anything that stops that leaves Git to write them, and only warns. A failed
+// checkout removes the worktree again, keeping the branch, as plain
+// `git worktree add` does.
+func (r *Repo) checkout(ctx context.Context, dest string, args []string) error {
+	if !cloneSupported || r.indexEntries() < cloneMinFiles {
+		_, err := git(ctx, r.dir, append(r.parallelCheckout(ctx), args...)...)
+		return err
+	}
+	phase := phases()
+	// The same -c as plain creation, so Git's children (the branch it creates,
+	// the reset, filters, hooks) see the same configuration it gives them.
+	add := append(r.parallelCheckout(ctx), append([]string{"worktree", "add", "--no-checkout"}, args[2:]...)...)
+	if _, err := git(ctx, r.dir, add...); err != nil {
+		return err
+	}
+	phase("worktree add --no-checkout")
+	commit, err := git(ctx, dest, "rev-parse", "--verify", "HEAD^{commit}")
+	if err == nil {
+		err = r.fill(ctx, dest, commit, phase)
+		failed, ok := errors.AsType[checkoutFailed](err)
+		if !ok {
+			return err
+		}
+		err = failed.err
+	}
+	// Nothing in it is anyone's yet: remove the registration and the files.
+	if _, rerr := git(ctx, r.dir, "worktree", "remove", "--force", "--force", dest); rerr != nil {
+		if rerr := removeTree(dest); rerr != nil {
+			err = fmt.Errorf("%w; and %s could not be removed: %v", err, dest, rerr)
+		}
+		git(ctx, r.dir, "worktree", "prune")
+	}
+	return err
+}
+
+// fill populates dest from clones where it can, then has Git write the rest.
+func (r *Repo) fill(ctx context.Context, dest, commit string, phase func(string)) error {
+	destGit, err := git(ctx, dest, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return checkoutFailed{err}
+	}
+	p, err := r.populate(ctx, dest, destGit, commit, phase)
+	if _, ok := errors.AsType[checkoutFailed](err); ok {
+		return err
+	}
+	if err != nil && !errors.Is(err, errCloneUnsupported) {
+		fmt.Fprintf(r.stderr, "gwt: warning: cloning failed, checking out instead: %v\n", err)
+	}
+	err = r.finishCheckout(ctx, dest, destGit, commit, p)
+	phase("checkout + hook")
+	return err
 }
 
 // checkoutWorkers is how many processes write a new checkout when Git's
