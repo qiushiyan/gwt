@@ -1,10 +1,9 @@
 # Working on gwt
 
 gwt places Git worktrees and decides when one may be removed. A person calls it
-through the zsh `gwt` function; the tmux popup, brief, drive, rex-worktree, the
-worktree mod and the clean-worktrees skill run the binary and
-read its output, so it is the one placement policy and the one removal engine
-they share. `README.md` owns the design; read it before changing behaviour.
+through the zsh `gwt` function; brief, drive, the worktree mod and the
+clean-worktrees skill run the binary and read its output, so it is the one
+placement policy and the one removal engine they share. `README.md` owns the design; read it before changing behaviour.
 
 - One maintainer's tool: commit on `main`, push at milestones, and keep
   changes proportional to demonstrated failures or requested features.
@@ -12,12 +11,11 @@ they share. `README.md` owns the design; read it before changing behaviour.
   for the config files, x/term for the terminal check, and x/sys for the
   clone path's macOS calls.
 - **Contracts other repositories depend on:** `create`'s path line or JSON
-  (popup, rex-worktree, the worktree mod, brief); `resolve`'s line and
-  `path` (brief, the worktree mod); `list --json` and `trunk --fetch --json` (popup,
-  rex-worktree); `merged --json`, read even on exit 1 (drive, the
-  clean-worktrees audit, popup); `remove --json`, one object per target, read
-  even on exit 1, its `error` text matched by tests (popup, the clean-worktrees
-  runner, the commands brief closeout emits); `config show --json` (clean-worktrees);
+  (the worktree mod, brief); `resolve`'s line and `path` (brief, the worktree
+  mod); `merged --json`, read even on exit 1 (drive, the clean-worktrees
+  audit); `remove --json`, one object per target, read even on exit 1, its
+  `error` text matched by tests (the clean-worktrees runner, the commands
+  brief closeout emits); `config show --json` (clean-worktrees);
   the root help's `Commands:` block (the zsh completion test); exit codes, which
   the zsh wrapper passes through. Pinned byte for byte by `TestContracts`
   (`cmd/gwt/testdata/contract`, rewritten with `GWT_CONTRACT_UPDATE=1`;

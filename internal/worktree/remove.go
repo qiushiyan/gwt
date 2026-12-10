@@ -75,8 +75,8 @@ func (w *Worktree) refusal(o RemoveOptions) error {
 //
 // A checkout is renamed into <worktree_root>/.trash (instant on one
 // filesystem), unregistered, and swept by a detached process, so a caller
-// that exits at once, like a closing tmux popup, neither waits for large
-// dependency trees nor kills the sweep. The commit and the dirt are read again
+// that exits at once neither waits for large dependency trees nor kills the
+// sweep. The commit and the dirt are read again
 // after the verdict's fetch, just before the snapshot and the rename, and a
 // branch goes only from the commit that was judged; nothing irreversible
 // happens without a recovery ref. A writer still at work in the checkout can
@@ -394,8 +394,8 @@ func (r *Repo) removeEmptyParents(path string) {
 }
 
 // sweep deletes this batch's trash, and any batch a killed run left behind,
-// in a new session: it outlives the caller and the hangup a closing tmux popup
-// sends its process group. Batches younger than trashGrace may still belong to
+// in a new session: it outlives the caller and any hangup sent to the
+// caller's process group. Batches younger than trashGrace may still belong to
 // another run, so they are left to it.
 //
 // An older batch can still be under its own run's deletion, since a large

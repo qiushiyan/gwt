@@ -209,8 +209,8 @@ type Verdicts struct {
 // A full commit id (SHA-1 or SHA-256), accepted where a branch is not found.
 var commitID = regexp.MustCompile(`^[0-9a-f]{40}([0-9a-f]{24})?$`)
 
-// Merged judges local branches with or without a checkout, e.g. after the
-// popup has already moved a worktree away and must decide the branch's fate.
+// Merged judges local branches with or without a checkout, e.g. a branch
+// whose worktree is already gone and whose fate is still open.
 // An argument that names no local branch but is a full commit id is judged as
 // that commit, which is how a caller holding a detached checkout's HEAD asks.
 // With into, the verdict is measured against that revision instead of the

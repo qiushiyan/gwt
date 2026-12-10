@@ -343,8 +343,8 @@ func TestHelperRemove(t *testing.T) {
 
 // The checkout leaves at once; a detached process deletes it with any batch a
 // killed run left, and spares a batch another run may still be sweeping. The
-// deletion survives the hangup a closing tmux popup sends its caller's process
-// group the moment the caller exits.
+// deletion survives a hangup sent to the caller's process group the moment
+// the caller exits.
 func TestRemoveSweepsTrash(t *testing.T) {
 	f := setup(t)
 	trash := filepath.Join(f.home, "dev", ".worktrees", ".trash")

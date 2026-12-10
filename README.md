@@ -63,7 +63,7 @@ keep = "30d"                    # removal's recovery refs; "0" keeps them
 
 These are also the built-in defaults when no file exists. During creation,
 `base` affects only new branches; `HEAD` means the caller's current commit. A concrete ref such as
-`origin/main` avoids interactive confirmation. Shell, tmux, and agents use the
+`origin/main` avoids interactive confirmation. The shell and agents use the
 same defaults. A brief's explicit base still overrides them.
 
 Arrays replace inherited arrays; `copy_globs = []` disables seeding. Patterns
@@ -180,8 +180,8 @@ gwt trunk --fetch               # the trunk, refreshed when older than fetch.max
 else the main checkout's branch. Full ref names are tried, so a local branch
 called `origin/main` cannot shadow the remote. The trunk is not the creation
 `base`, which answers where a new branch forks from and is often the caller's
-HEAD. One verdict, `internal/worktree/verdict.go`, serves the tmux popup's tags
-and reap, removal, `brief`'s closeout, drive's landing check, and the
+HEAD. One verdict, `internal/worktree/verdict.go`, serves `list`, `merged`,
+removal, `brief`'s closeout, drive's landing check, and the
 clean-worktrees skill's audit, so they cannot disagree about a branch. The
 audit verifies its own base against the remote's advertised heads and passes it
 as `--into`; everything else measures against the trunk.
@@ -217,7 +217,7 @@ fetches: the caller owns its freshness.
 
 ## Removal
 
-gwt is the one removal engine: the tmux popup, `brief`'s closeout and the
+gwt is the one removal engine: `brief`'s closeout, drive and the
 clean-worktrees skill all call it. Run from another checkout of the same
 repository:
 
@@ -256,7 +256,7 @@ fetch, so after it the commit and the dirt are read again, just before anything
 is kept or moved; a target that changed meanwhile is refused. The branch is deleted only from the commit that
 was judged (`git update-ref -d` with the expected value). A writer still
 working in the checkout can race that last read, so callers stop their own
-first (the popup kills the checkout's windows before calling gwt).
+first.
 
 **Recovery.** Nothing irreversible happens without a ref under
 `refs/wt-trash/<epoch>.<pid>/<slot>-<name>`, outside `refs/heads` so no branch
@@ -279,9 +279,10 @@ instant on one filesystem however large its dependency trees, then
 unregistered. Its now-empty parent directories under the repository's root are
 removed without scanning siblings. A process in its own session deletes the
 batch, then each batch older than two minutes, one deletion apiece, so the
-caller returns at once and a closing tmux popup's hangup cannot stop it. An
-older batch can still be mid-deletion by its own run, and concurrent deletions
-of one tree can stop silently: a batch they collide on waits for a later sweep.
+caller returns at once and a hangup sent to the caller's process group cannot
+stop it. An older batch can still be mid-deletion by its own run, and
+concurrent deletions of one tree can stop silently: a batch they collide on
+waits for a later sweep.
 Ignored files, including seeded prerequisites, go with the checkout; the
 clean-worktrees skill archives them first when they matter.
 
@@ -292,20 +293,13 @@ from partial completion, even when the repository cannot be opened.
 unregistering it then fails (`git worktree prune` drops the registration), so a
 caller never treats a gone checkout as still there; a branch deletion that fails
 after it leaves the branch for inspection. A failed target does not stop the
-batch. gwt does not touch tmux windows or processes working in a checkout; its
-callers do.
+batch. gwt does not stop processes working in a checkout; its callers do.
 
 ## Integration boundaries
 
 - The dotfiles zsh `gwt` function and its completion wrap the binary; the
   function adds only the parent-shell `cd` for `--cd`. No creation logic lives
   in the shell.
-- The tmux popup calls `gwt create -n` using the shared configuration, at
-  its terminal, so the new path lands on the clipboard. It then opens the
-  window and delivers dependency installation and the agent command. Its rows
-  and reap come from `gwt list --json` (`removable`, `merged`), its branch
-  prompts from `gwt merged`, its background refresh from `gwt trunk --fetch`,
-  and every removal from `gwt remove`. Prompts and tmux windows stay there.
 - `brief start` calls `gwt path`, `gwt resolve`, and `gwt create -n --json`,
   retaining its own slot diagnosis and resume behavior. Its clipboard pointer,
   copied after creation, replaces any path gwt copied.
@@ -319,12 +313,10 @@ callers do.
   branch it holds.
 - drive asks `gwt merged <branches…> [<commit>] --json` whether a session's
   work landed, reading the verdicts even when gwt exits 1 for a target it could
-  not judge.
-- rex-worktree and the `/wt` mod create through `gwt create --non-interactive`
-  and take the path from the last line of its output; rex-worktree lists
-  through `gwt list --json`.
-- The dotfiles worktree mod reads `gwt path` for the root a session follows a
-  new worktree under.
+  not judge, then removes a landed branch with `gwt remove <branch>`.
+- The dotfiles worktree mod's `/wt` creates through `gwt create
+  --non-interactive` and takes the path from the last line of its output; the
+  mod reads `gwt path` for the root a session follows a new worktree under.
 
 Creation prints one path or one JSON object, and `resolve` one line or JSON
 object. Diagnostics and prompts use stderr; a failure reads

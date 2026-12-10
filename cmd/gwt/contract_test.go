@@ -17,10 +17,9 @@ import (
 
 // The output other programs read, byte for byte, for the argv each one
 // sends: brief (resolve, path, create --json, the remove commands closeout
-// emits), drive (merged --json), the tmux popup (list --json, trunk --fetch
-// --json, create, remove --json, merged --json), rex-worktree and the /wt mod
-// (create), the clean-worktrees scripts (merged --into, remove --keep-branch
-// --expect-head, config show --json), and agents reading the text forms.
+// emits), drive (merged --json), the /wt mod (path, create), the
+// clean-worktrees scripts (merged --into, remove --keep-branch --expect-head,
+// config show --json), and agents reading the text forms.
 // AGENTS.md names each consumer. Help pages are TestHelpPages'.
 //
 // Each case runs in process, through the entry main uses. With
@@ -51,7 +50,7 @@ func TestContracts(t *testing.T) {
 	c.expect(!c.exists(c.path("feat/claim")), "path created the checkout's directory")
 
 	// Creation in each form callers use: brief's flags after positionals, the
-	// popup's and agents' plain path line, the bare form a person types.
+	// /wt mod's and agents' plain path line, the bare form a person types.
 	c.pin("create-brief-json", "create", "--non-interactive", "feat/new", "main", "--new", "--json")
 	c.expect(c.exists(filepath.Join(c.path("feat/new"), ".env")) && c.hasRef("refs/heads/feat/new"), "feat/new was not created and seeded")
 	c.pin("create-plain", "create", "--non-interactive", "feat/plain")
