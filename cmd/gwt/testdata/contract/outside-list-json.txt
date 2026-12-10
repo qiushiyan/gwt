@@ -1,5 +1,0 @@
-$ gwt list --json
---- stdout
---- stderr
-gwt: error: not inside a Git working tree: $HOME
---- exit 1

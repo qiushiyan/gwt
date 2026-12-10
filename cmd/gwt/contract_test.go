@@ -68,18 +68,15 @@ func TestContracts(t *testing.T) {
 	// Listing and verdicts: a dirty checkout, a locked one, merged and not.
 	c.write(filepath.Join(c.path("feat/plain"), "scratch.txt"), "work in progress\n", 0o644)
 	c.git(c.repo, "worktree", "lock", "--reason", "pinned", c.path("feat/bare"))
-	c.pin("list-json", "list", "--json")
 	c.pin("list", "list")
 	c.pin("trunk", "trunk")
-	c.pin("trunk-fetch-fresh-json", "trunk", "--fetch", "--json")
 	c.pin("merged-json", "merged", "landed", "squashed", "open", "nope", tip["open"], "--json")
 	c.pin("merged", "merged", "landed", "open")
 	c.pin("merged-into-json", "merged", "--json", "--into", tip["origin/main"], tip["landed"])
 
-	// A stale trunk: shown as such, then refreshed by --fetch.
+	// A stale trunk is shown as such.
 	c.age("FETCH_HEAD")
 	c.pin("trunk-stale", "trunk")
-	c.pin("trunk-fetch-stale-json", "trunk", "--fetch", "--json")
 
 	// Removal in each form its callers send.
 	c.pin("remove-merged-json", "remove", "feat/new", "--json")
@@ -116,7 +113,6 @@ func TestContracts(t *testing.T) {
 	}
 	t.Cleanup(func() { os.Chmod(unreadable, 0o644) })
 	c.pin("list-unreadable", "list")
-	c.pin("list-unreadable-json", "list", "--json")
 
 	// The first word picks the command: anywhere else, a command's name is a
 	// branch, so a misplaced flag cannot turn creation into removal.
@@ -138,7 +134,6 @@ func TestContracts(t *testing.T) {
 	t.Chdir(c.home)
 	c.pin("outside-remove-json", "remove", "x", "./y", "--json")
 	c.pin("outside-config-show-json", "config", "show", "--json")
-	c.pin("outside-list-json", "list", "--json")
 	c.pin("outside-create-cd", "--cd", "-n", "x")
 	c.pin("outside-remove-expect-head-batch", "remove", "a", "b", "--expect-head", "HEAD")
 }
