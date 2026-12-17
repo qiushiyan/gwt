@@ -153,10 +153,16 @@ failure removes that worktree and keeps the branch, as plain creation does.
 Where a clone cannot be proven equal, gwt does not clone. That covers
 configuration that renders bytes or writes the index differently, and any
 smudge filter but Git LFS's own, which Git would run with the clones already
-beside it. The decision (`cloneSetup` and `gitConfig.refusal` in
-`internal/worktree/cow.go`) is made before anything is registered, so a refused
-creation is plain. When the new worktree reads other configuration than the
-caller, or cloning fails partway, Git writes the whole checkout and gwt warns.
+beside it. Git LFS writes the pointer, not the object, for a path its fetch
+exclusion matches, even when the store holds the object (git-lfs 3.8.1), so
+no LFS file a target `.lfsconfig` could exclude is vouched for: only one
+whose path contains none of its literal excluded paths. An inclusion, a
+pattern, or a fetch filter in Git's configuration leaves every LFS file to
+Git (the reading of `.lfsconfig` in `internal/worktree/cow.go`). The decision
+(`cloneSetup` and `gitConfig.refusal` in `internal/worktree/cow.go`) is made
+before anything is registered, so a refused creation is plain. When the new
+worktree reads other configuration than the caller, or cloning fails partway,
+Git writes the whole checkout and gwt warns.
 
 The source is the caller's linked worktree when it is at the target commit,
 else the main checkout. Its untracked and ignored paths are never cloned, and
