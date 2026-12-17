@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -443,10 +445,11 @@ func filterDriver(key string) (name, kind string, ok bool) {
 }
 
 // rendering is what decides conversions beyond the attributes: whether Git
-// LFS's own smudge writes the objects, where they live, and which paths the
-// target's fetch exclusion may leave as pointers.
+// LFS's own smudge writes the objects, and if not why, where they live, and
+// which paths the target's fetch exclusion may leave as pointers.
 type rendering struct {
 	lfs     bool
+	why     string   // what keeps the store out; set exactly when lfs is not
 	objects string   // the local LFS object store
 	exclude []string // the target .lfsconfig's excluded paths, lowercased
 }
@@ -455,7 +458,8 @@ type rendering struct {
 // unskipped, with no fetch filter in the configuration, no relocated store
 // and no .lfsconfig in the target that lfsExclusions refuses, and with
 // git-lfs at hand to run it. lfsconfig is the target's .lfsconfig, nil when
-// it has none.
+// it has none. Each refusal is its reason: the store is used exactly when
+// none applies, so none can turn it off without saying why.
 func (c gitConfig) rendering(objects string, lfsconfig map[string][]string) rendering {
 	process, _ := c.get("filter.lfs.process")
 	smudge, _ := c.get("filter.lfs.smudge")
@@ -464,11 +468,24 @@ func (c gitConfig) rendering(objects string, lfsconfig map[string][]string) rend
 	storage, _ := c.get("lfs.storage")
 	skip := os.Getenv("GIT_LFS_SKIP_SMUDGE")
 	_, lookErr := exec.LookPath("git-lfs")
-	paths, accepted := lfsExclusions(lfsconfig)
-	lfs := (process == "git-lfs filter-process" || process == "" && smudge == "git-lfs smudge -- %f") &&
-		(skip == "" || skip == "0" || strings.EqualFold(skip, "false")) &&
-		include == "" && exclude == "" && storage == "" && accepted && lookErr == nil
-	return rendering{lfs: lfs, objects: objects, exclude: paths}
+	paths, why := lfsExclusions(lfsconfig)
+	for _, r := range []struct {
+		applies bool
+		why     string
+	}{
+		{!(process == "git-lfs filter-process" || process == "" && smudge == "git-lfs smudge -- %f"), "Git's lfs filter is not the one `git lfs install` writes"},
+		{!(skip == "" || skip == "0" || strings.EqualFold(skip, "false")), "GIT_LFS_SKIP_SMUDGE is set"},
+		{include != "", "Git's configuration sets lfs.fetchinclude"},
+		{exclude != "", "Git's configuration sets lfs.fetchexclude"},
+		{storage != "", "Git's configuration sets lfs.storage"},
+		{lookErr != nil, "git-lfs is not on PATH"},
+	} {
+		if r.applies {
+			why = r.why
+			break
+		}
+	}
+	return rendering{lfs: why == "", why: why, objects: objects, exclude: paths}
 }
 
 // lfsExclusions reads a target .lfsconfig. Git LFS's smudge writes the
@@ -478,17 +495,18 @@ func (c gitConfig) rendering(objects string, lfsconfig map[string][]string) rend
 // remote's location, which a smudge from the store never reads, and
 // exclusions of literal paths, which excluded bounds without Git LFS's
 // matcher. A fetch inclusion, a pattern, or any other key refuses the store
-// for every path, as before .lfsconfig was read.
-func lfsExclusions(lfsconfig map[string][]string) ([]string, bool) {
+// for every path, as before .lfsconfig was read, and the refusal is its
+// reason; "" accepts.
+func lfsExclusions(lfsconfig map[string][]string) ([]string, string) {
 	var paths []string
-	for key, values := range lfsconfig {
+	for _, key := range slices.Sorted(maps.Keys(lfsconfig)) {
 		switch {
 		case key == "lfs.fetchexclude":
-			for _, v := range values {
+			for _, v := range lfsconfig[key] {
 				for p := range strings.SplitSeq(v, ",") {
 					p = strings.Trim(strings.TrimSpace(p), "/")
 					if !literalPath(p) {
-						return nil, false
+						return nil, fmt.Sprintf("the target's .lfsconfig excludes %q, which is not a literal path", p)
 					}
 					paths = append(paths, strings.ToLower(p))
 				}
@@ -496,10 +514,10 @@ func lfsExclusions(lfsconfig map[string][]string) ([]string, bool) {
 		case key == "lfs.url", key == "lfs.pushurl",
 			strings.HasPrefix(key, "remote.") && (strings.HasSuffix(key, ".lfsurl") || strings.HasSuffix(key, ".lfspushurl")):
 		default:
-			return nil, false
+			return nil, "the target's .lfsconfig sets " + key
 		}
 	}
-	return paths, true
+	return paths, ""
 }
 
 // literalPath is a relative path in plain ASCII with no glob syntax, no dot

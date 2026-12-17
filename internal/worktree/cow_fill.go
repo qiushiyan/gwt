@@ -122,8 +122,9 @@ func (r *Repo) populate(ctx context.Context, dest, destGit string, s prep, phase
 	}
 	slices.Sort(all)
 	var conv []conversion
+	var lfsFiles int
 	var convErr error
-	wg.Go(func() { conv, convErr = s.render.classify(ctx, dest, s.commit, all) })
+	wg.Go(func() { conv, lfsFiles, convErr = s.render.classify(ctx, dest, s.commit, all) })
 	phase("analyze")
 	defer wg.Wait()
 
@@ -139,6 +140,11 @@ func (r *Repo) populate(ctx context.Context, dest, destGit string, s prep, phase
 	wg.Wait()
 	if convErr != nil {
 		return populated{}, fmt.Errorf("reading the target's attributes: %w", convErr)
+	}
+	// A setting that keeps the store out costs every creation the smudge of
+	// each LFS file, seconds in a large repository, and nothing else shows it.
+	if lfsFiles > 0 && !s.render.lfs {
+		fmt.Fprintf(r.stderr, "gwt: %d LFS files left to Git's smudge, not cloned from the store: %s\n", lfsFiles, s.render.why)
 	}
 	// A verbatim candidate is the source's blob and still present; an LFS path
 	// takes its object from the store wherever it is.
@@ -477,13 +483,14 @@ const (
 // classify runs `git check-attr --source` over the paths in parallel shards:
 // one process over planlab's 62k paths took 0.76s, eight took 0.32s. Paths
 // arrive sorted, so a shard's paths share directories and Git's attribute
-// stack stays warm.
-func (r rendering) classify(ctx context.Context, dest, commit string, paths []string) ([]conversion, error) {
+// stack stays warm. It also counts the paths under Git LFS's filter.
+func (r rendering) classify(ctx context.Context, dest, commit string, paths []string) ([]conversion, int, error) {
 	conv := make([]conversion, len(paths))
 	index := make(map[string]int, len(paths))
 	for i, p := range paths {
 		index[p] = i
 	}
+	lfsFiles := 0
 	shards := min(8, max(1, len(paths)/2000))
 	size := (len(paths) + shards - 1) / shards
 	errs := make([]error, shards)
@@ -513,13 +520,16 @@ func (r rendering) classify(ctx context.Context, dest, commit string, paths []st
 		for path, a := range attrs {
 			if i, ok := index[path]; ok {
 				conv[i] = r.decide(path, a)
+				if a["filter"] == "lfs" {
+					lfsFiles++
+				}
 			}
 		}
 	})
 	if err := errors.Join(errs...); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return conv, nil
+	return conv, lfsFiles, nil
 }
 
 // decide is one path's conversion from its attributes. Under the

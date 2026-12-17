@@ -376,7 +376,7 @@ func TestClassifyReadsTheTargetsAttributes(t *testing.T) {
 	// index where the file is missing.
 	write(t, filepath.Join(f.dir, ".gitattributes"), "", 0o644)
 	f.mustGit(f.dir, "add", ".gitattributes")
-	conv, err := rendering{}.classify(context.Background(), f.dir, f.mustGit(f.dir, "rev-parse", "HEAD"), []string{"a.txt"})
+	conv, _, err := rendering{}.classify(context.Background(), f.dir, f.mustGit(f.dir, "rev-parse", "HEAD"), []string{"a.txt"})
 	if err != nil || conv[0] != other {
 		t.Fatalf("a.txt: %v %v, want other", conv, err)
 	}
@@ -909,16 +909,16 @@ func TestLFSExclusions(t *testing.T) {
 		"an include":                 {cfg: map[string][]string{"include.path": {"other"}}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, ok := lfsExclusions(c.cfg)
+			got, why := lfsExclusions(c.cfg)
 			if c.want == nil {
-				if ok {
+				if why == "" {
 					t.Fatalf("accepted %v as %v", c.cfg, got)
 				}
 				return
 			}
 			slices.Sort(got)
-			if !ok || !slices.Equal(append([]string{}, got...), c.want) {
-				t.Fatalf("got %v %v, want %v", got, ok, c.want)
+			if why != "" || !slices.Equal(append([]string{}, got...), c.want) {
+				t.Fatalf("got %v (refused: %q), want %v", got, why, c.want)
 			}
 		})
 	}
@@ -1031,6 +1031,36 @@ func TestClonedLFSLeavesExcludedPathsToGit(t *testing.T) {
 		t.Fatalf("the excluded file is not its pointer: %.40q", data)
 	}
 	f.shares(plain, cloned, "assets/a2.bin")
+}
+
+// A setting that keeps the store out costs every creation the smudge of each
+// LFS file and changes nothing else, so creation names it; an exclusion the
+// store survives says nothing.
+func TestClonedLFSSaysWhatKeepsTheStoreOut(t *testing.T) {
+	needClones(t)
+	for exclusion, want := range map[string]string{
+		"assets/a*.bin": `gwt: 5 LFS files left to Git's smudge, not cloned from the store: the target's .lfsconfig excludes "assets/a*.bin", which is not a literal path`,
+		"assets/a1.bin": "",
+	} {
+		t.Run(exclusion, func(t *testing.T) {
+			f := setup(t)
+			lfsFake(t, f)
+			write(t, filepath.Join(f.dir, ".lfsconfig"), "[lfs]\n\tfetchexclude = "+exclusion+"\n", 0o644)
+			f.commitAll("exclude assets")
+			f.age()
+			plain, cloned := f.plainAndCloned("notice", "main")
+			sameShape(t, plain, cloned)
+			got := ""
+			for line := range strings.SplitSeq(f.log.String(), "\n") {
+				if strings.Contains(line, "LFS files left") {
+					got = line
+				}
+			}
+			if got != want {
+				t.Fatalf("notice %q, want %q", got, want)
+			}
+		})
+	}
 }
 
 // An object missing from the local store makes Git LFS's smudge fail, so plain
@@ -1176,8 +1206,9 @@ func TestLFSSmudgeMustBeActive(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := cfg.rendering("", c.lfsconfig).lfs; got != c.want {
-				t.Fatalf("lfs %v, want %v", got, c.want)
+			r := cfg.rendering("", c.lfsconfig)
+			if r.lfs != c.want || r.lfs != (r.why == "") {
+				t.Fatalf("lfs %v (why %q), want %v and a reason exactly when the store is out", r.lfs, r.why, c.want)
 			}
 		})
 	}
