@@ -868,9 +868,59 @@ func TestDecideConversion(t *testing.T) {
 		{lfsOn, base("filter", "custom"), other},
 		{plain, base("filter", "unset"), verbatim},
 	} {
-		if got := c.r.decide(c.attrs); got != c.want {
+		if got := c.r.decide("assets/a.bin", c.attrs); got != c.want {
 			t.Errorf("%+v %v: %v, want %v", c.r, c.attrs, got, c.want)
 		}
+	}
+	// A path an excluded path occurs in, in any case, is Git's to smudge.
+	excluding := rendering{lfs: true, exclude: []string{"assets/fonts"}}
+	for path, want := range map[string]conversion{
+		"assets/fonts/a.woff2":     other,
+		"Assets/Fonts/a.woff2":     other,
+		"vendor/assets/fonts/x":    other,
+		"assets/fonts-old/a.woff2": other,
+		"assets/images/a.png":      lfsSmudge,
+		"fonts/a.woff2":            lfsSmudge,
+	} {
+		if got := excluding.decide(path, base("filter", "lfs", "text", "unset")); got != want {
+			t.Errorf("%s under %v: %v, want %v", path, excluding.exclude, got, want)
+		}
+	}
+}
+
+// A target .lfsconfig keeps the store in use only when what it sets cannot
+// change a smudge from the store, and its exclusions are literal paths.
+func TestLFSExclusions(t *testing.T) {
+	for name, c := range map[string]struct {
+		cfg  map[string][]string
+		want []string // nil: refused
+	}{
+		"none":                       {cfg: nil, want: []string{}},
+		"a literal directory":        {cfg: map[string][]string{"lfs.fetchexclude": {"playgrounds/font-studio"}}, want: []string{"playgrounds/font-studio"}},
+		"a list, spaced and slashed": {cfg: map[string][]string{"lfs.fetchexclude": {" /Docs/Big/ , media"}}, want: []string{"docs/big", "media"}},
+		"the remote's location":      {cfg: map[string][]string{"lfs.url": {"https://x"}, "remote.origin.lfsurl": {"https://y"}}, want: []string{}},
+		"a glob":                     {cfg: map[string][]string{"lfs.fetchexclude": {"assets/**"}}},
+		"a character class":          {cfg: map[string][]string{"lfs.fetchexclude": {"a[bc]"}}},
+		"a dot segment":              {cfg: map[string][]string{"lfs.fetchexclude": {"a/../b"}}},
+		"an empty entry":             {cfg: map[string][]string{"lfs.fetchexclude": {"a,,b"}}},
+		"beyond ASCII":               {cfg: map[string][]string{"lfs.fetchexclude": {"médias"}}},
+		"an inclusion":               {cfg: map[string][]string{"lfs.fetchinclude": {"assets"}}},
+		"a relocated store":          {cfg: map[string][]string{"lfs.storage": {"/elsewhere"}}},
+		"an include":                 {cfg: map[string][]string{"include.path": {"other"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, ok := lfsExclusions(c.cfg)
+			if c.want == nil {
+				if ok {
+					t.Fatalf("accepted %v as %v", c.cfg, got)
+				}
+				return
+			}
+			slices.Sort(got)
+			if !ok || !slices.Equal(append([]string{}, got...), c.want) {
+				t.Fatalf("got %v %v, want %v", got, ok, c.want)
+			}
+		})
 	}
 }
 
@@ -901,6 +951,10 @@ store="$(git rev-parse --path-format=absolute --git-common-dir)/lfs/objects"
 case "$1" in
 smudge)
 	ptr=$(cat)
+	# A fetch exclusion leaves the pointer, object in the store or not, as
+	# git-lfs 3.8.1 does; read from the checkout's .lfsconfig, else HEAD's.
+	ex=$(git config -f .lfsconfig lfs.fetchexclude 2>/dev/null || git config --blob HEAD:.lfsconfig lfs.fetchexclude 2>/dev/null)
+	if [ -n "$ex" ]; then case "$3" in "$ex"|"$ex"/*) printf '%s\n' "$ptr"; exit 0 ;; esac; fi
 	oid=$(printf '%s\n' "$ptr" | sed -n 's/^oid sha256://p')
 	[ -n "$oid" ] || { printf '%s' "$ptr"; exit 0; }
 	obj="$store/$(echo "$oid" | cut -c1-2)/$(echo "$oid" | cut -c3-4)/$oid"
@@ -955,6 +1009,28 @@ func TestClonedLFSFilesHoldTheirObjects(t *testing.T) {
 		t.Fatalf("expected every file vouched for, the LFS ones from the store:\n%s", f.log.String())
 	}
 	f.shares(plain, cloned, "assets/a0.bin")
+}
+
+// A path the target's .lfsconfig excludes is its pointer in a plain checkout,
+// though the store holds its object, so creation leaves it to Git's smudge
+// and clones the other LFS files from the store.
+func TestClonedLFSLeavesExcludedPathsToGit(t *testing.T) {
+	needClones(t)
+	f := setup(t)
+	lfsFake(t, f)
+	write(t, filepath.Join(f.dir, ".lfsconfig"), "[lfs]\n\tfetchexclude = assets/a1.bin\n", 0o644)
+	f.commitAll("exclude one asset")
+	f.age()
+	f.traced()
+	plain, cloned := f.plainAndCloned("excluded", "main")
+	sameShape(t, plain, cloned)
+	if !strings.Contains(f.log.String(), "lfs 4 of 4") {
+		t.Fatalf("expected the four other LFS files from the store:\n%s", f.log.String())
+	}
+	if data, _ := os.ReadFile(filepath.Join(cloned, "assets", "a1.bin")); !strings.HasPrefix(string(data), "version https://git-lfs") {
+		t.Fatalf("the excluded file is not its pointer: %.40q", data)
+	}
+	f.shares(plain, cloned, "assets/a2.bin")
 }
 
 // An object missing from the local store makes Git LFS's smudge fail, so plain
@@ -1071,7 +1147,7 @@ func TestLFSSmudgeMustBeActive(t *testing.T) {
 	ctx := context.Background()
 	for name, c := range map[string]struct {
 		config, env [2]string
-		lfsconfig   bool
+		lfsconfig   map[string][]string
 		want        bool
 	}{
 		"as git lfs install writes it":   {want: true},
@@ -1081,7 +1157,8 @@ func TestLFSSmudgeMustBeActive(t *testing.T) {
 		"a fetch exclusion":              {config: [2]string{"lfs.fetchexclude", "assets/**"}},
 		"a fetch inclusion":              {config: [2]string{"lfs.fetchinclude", "assets/**"}},
 		"a relocated store":              {config: [2]string{"lfs.storage", "/elsewhere"}},
-		"a .lfsconfig in the target":     {lfsconfig: true},
+		"a .lfsconfig excluding a glob":  {lfsconfig: map[string][]string{"lfs.fetchexclude": {"assets/**"}}},
+		"a .lfsconfig excluding a path":  {lfsconfig: map[string][]string{"lfs.fetchexclude": {"assets/a1.bin"}}, want: true},
 		"process wins over smudge":       {config: [2]string{"filter.lfs.process", "my-lfs filter-process"}},
 		"git lfs install's process form": {config: [2]string{"filter.lfs.process", "git-lfs filter-process"}, want: true},
 		"no git-lfs to run it":           {env: [2]string{"PATH", "/usr/bin:/bin"}},

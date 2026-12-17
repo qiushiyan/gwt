@@ -443,16 +443,20 @@ func filterDriver(key string) (name, kind string, ok bool) {
 }
 
 // rendering is what decides conversions beyond the attributes: whether Git
-// LFS's own smudge writes the objects, and where they live.
+// LFS's own smudge writes the objects, where they live, and which paths the
+// target's fetch exclusion may leave as pointers.
 type rendering struct {
 	lfs     bool
-	objects string // the local LFS object store
+	objects string   // the local LFS object store
+	exclude []string // the target .lfsconfig's excluded paths, lowercased
 }
 
 // rendering: the LFS smudge counts only as `git lfs install` writes it,
-// unskipped, with no fetch filter, no relocated store and no .lfsconfig in the
-// target, and with git-lfs at hand to run it.
-func (c gitConfig) rendering(objects string, lfsconfig bool) rendering {
+// unskipped, with no fetch filter in the configuration, no relocated store
+// and no .lfsconfig in the target that lfsExclusions refuses, and with
+// git-lfs at hand to run it. lfsconfig is the target's .lfsconfig, nil when
+// it has none.
+func (c gitConfig) rendering(objects string, lfsconfig map[string][]string) rendering {
 	process, _ := c.get("filter.lfs.process")
 	smudge, _ := c.get("filter.lfs.smudge")
 	include, _ := c.get("lfs.fetchinclude")
@@ -460,10 +464,76 @@ func (c gitConfig) rendering(objects string, lfsconfig bool) rendering {
 	storage, _ := c.get("lfs.storage")
 	skip := os.Getenv("GIT_LFS_SKIP_SMUDGE")
 	_, lookErr := exec.LookPath("git-lfs")
+	paths, accepted := lfsExclusions(lfsconfig)
 	lfs := (process == "git-lfs filter-process" || process == "" && smudge == "git-lfs smudge -- %f") &&
 		(skip == "" || skip == "0" || strings.EqualFold(skip, "false")) &&
-		include == "" && exclude == "" && storage == "" && !lfsconfig && lookErr == nil
-	return rendering{lfs: lfs, objects: objects}
+		include == "" && exclude == "" && storage == "" && accepted && lookErr == nil
+	return rendering{lfs: lfs, objects: objects, exclude: paths}
+}
+
+// lfsExclusions reads a target .lfsconfig. Git LFS's smudge writes the
+// pointer, not the object, for a path its fetch exclusion matches, even when
+// the store holds the object (git-lfs 3.8.1, measured on planlab's
+// playgrounds/font-studio). A .lfsconfig is accepted when it sets only the
+// remote's location, which a smudge from the store never reads, and
+// exclusions of literal paths, which excluded bounds without Git LFS's
+// matcher. A fetch inclusion, a pattern, or any other key refuses the store
+// for every path, as before .lfsconfig was read.
+func lfsExclusions(lfsconfig map[string][]string) ([]string, bool) {
+	var paths []string
+	for key, values := range lfsconfig {
+		switch {
+		case key == "lfs.fetchexclude":
+			for _, v := range values {
+				for p := range strings.SplitSeq(v, ",") {
+					p = strings.Trim(strings.TrimSpace(p), "/")
+					if !literalPath(p) {
+						return nil, false
+					}
+					paths = append(paths, strings.ToLower(p))
+				}
+			}
+		case key == "lfs.url", key == "lfs.pushurl",
+			strings.HasPrefix(key, "remote.") && (strings.HasSuffix(key, ".lfsurl") || strings.HasSuffix(key, ".lfspushurl")):
+		default:
+			return nil, false
+		}
+	}
+	return paths, true
+}
+
+// literalPath is a relative path in plain ASCII with no glob syntax, no dot
+// segment and no escape: one that any matcher can match only where its text
+// occurs in the path.
+func literalPath(p string) bool {
+	if p == "" || strings.ContainsAny(p, `*?[]{}!\`) {
+		return false
+	}
+	for seg := range strings.SplitSeq(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	for i := range len(p) {
+		if p[i] < 0x20 || p[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// excluded reports whether a fetch exclusion could match path: whether one of
+// the excluded paths occurs in it, in any case. That bounds every way Git LFS
+// matches a literal (anchored, at any depth, as a prefix), so a path it clears
+// is one the smudge writes from the store.
+func (r rendering) excluded(path string) bool {
+	lower := strings.ToLower(path)
+	for _, p := range r.exclude {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func phases() func(string) {

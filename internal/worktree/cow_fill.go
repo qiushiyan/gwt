@@ -90,8 +90,11 @@ func (r *Repo) populate(ctx context.Context, dest, destGit string, s prep, phase
 	if s.srcHead, err = git(ctx, s.src, "rev-parse", "--verify", "HEAD^{commit}"); err != nil {
 		return populated{}, fmt.Errorf("reading the source's commit: %w", err)
 	}
-	_, noLFSConfig := git(ctx, dest, "cat-file", "-e", s.commit+":.lfsconfig")
-	s.render = s.config.rendering(filepath.Join(r.common, "lfs", "objects"), noLFSConfig == nil)
+	lfsconfig, err := blobConfig(ctx, dest, s.commit+":.lfsconfig")
+	if err != nil {
+		return populated{}, fmt.Errorf("reading the target's .lfsconfig: %w", err)
+	}
+	s.render = s.config.rendering(filepath.Join(r.common, "lfs", "objects"), lfsconfig)
 	var srcTree, dstTree *tree
 	var skip map[string]bool
 	errs := make([]error, 3)
@@ -509,7 +512,7 @@ func (r rendering) classify(ctx context.Context, dest, commit string, paths []st
 		defer mu.Unlock()
 		for path, a := range attrs {
 			if i, ok := index[path]; ok {
-				conv[i] = r.decide(a)
+				conv[i] = r.decide(path, a)
 			}
 		}
 	})
@@ -526,17 +529,42 @@ func (r rendering) classify(ctx context.Context, dest, commit string, paths []st
 // for a binary path, but check-attr prints `-text` and the string
 // `text=unset` alike, and only the first is binary. Values are Git's:
 // "unspecified", "set", "unset", or a string.
-func (r rendering) decide(a map[string]string) conversion {
+//
+// An LFS path a fetch exclusion could match is left to Git, whose smudge
+// decides between the object and its pointer.
+func (r rendering) decide(path string, a map[string]string) conversion {
 	on := func(k string) bool { return a[k] != "unspecified" && a[k] != "unset" }
 	switch {
 	case on("ident"), on("working-tree-encoding"), a["eol"] == "crlf":
 		return other
 	case !on("filter"):
 		return verbatim
-	case a["filter"] == "lfs" && r.lfs:
+	case a["filter"] == "lfs" && r.lfs && !r.excluded(path):
 		return lfsSmudge
 	}
 	return other
+}
+
+// blobConfig reads the configuration file a revision holds at rev (such as
+// <commit>:.lfsconfig), each key with its values in order, or nil when the
+// revision holds no such file.
+func blobConfig(ctx context.Context, dir, rev string) (map[string][]string, error) {
+	if _, err := git(ctx, dir, "cat-file", "-e", rev); err != nil {
+		return nil, nil
+	}
+	out, err := git(ctx, dir, "config", "--blob", rev, "--list", "-z")
+	if err != nil {
+		return nil, err
+	}
+	cfg := map[string][]string{}
+	for rec := range strings.SplitSeq(out, "\x00") {
+		if rec == "" {
+			continue
+		}
+		key, value, _ := strings.Cut(rec, "\n")
+		cfg[key] = append(cfg[key], value)
+	}
+	return cfg, nil
 }
 
 // entry is one index entry this file vouches for.
