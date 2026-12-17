@@ -131,7 +131,13 @@ commits back to 116 MB, in about plain creation's time. Below `cloneMinFiles`
 entries in the main checkout's index, and off macOS, creation is plain
 `git worktree add`: there Git is as quick and little disk is at stake. Cloning
 a whole checkout, index included, as `git cow` does, was rejected: it trusts the
-source's stat cache and carries its dirt.
+source's stat cache and carries its dirt. So was a spare checkout made ahead
+and switched to the target at creation: a switch leaves a blob the two commits
+share rendered under the spare's attributes (after an attributes-only commit
+it kept LF where plain creation writes CRLF, and `git status` called it
+clean), and it splits creation's hooks and failure handling over two
+operations (`~/dev/brief/EVIDENCE.md` § 2026-12-17 — the spare checkout,
+decided).
 
 The promise is that a cloned worktree is what plain creation makes of the same
 commit, in bytes, modes, flags and extended attributes, and that creation
@@ -158,7 +164,10 @@ exclusion matches, even when the store holds the object (git-lfs 3.8.1), so
 no LFS file a target `.lfsconfig` could exclude is vouched for: only one
 whose path contains none of its literal excluded paths. An inclusion, a
 pattern, or a fetch filter in Git's configuration leaves every LFS file to
-Git (the reading of `.lfsconfig` in `internal/worktree/cow.go`). The decision
+Git (the reading of `.lfsconfig` in `internal/worktree/cow.go`). Whatever keeps
+the store out is named on stderr when the target has LFS files, since nothing
+else shows the seconds it costs: planlab's `.lfsconfig` did so unnoticed for
+thirteen days. The decision
 (`cloneSetup` and `gitConfig.refusal` in `internal/worktree/cow.go`) is made
 before anything is registered, so a refused creation is plain. When the new
 worktree reads other configuration than the caller, or cloning fails partway,
