@@ -9,7 +9,7 @@ placement policy and the one removal engine they share. `README.md` owns the des
   changes proportional to demonstrated failures or requested features.
   Dependencies: the standard library, clikit and Kong, plus BurntSushi/toml
   for the config files, x/term for the terminal check, and x/sys for the
-  clone path's macOS calls.
+  clone path's macOS calls. JSON is `encoding/json/v2`.
 - **Contracts other repositories depend on:** `create`'s path line or JSON
   (the worktree mod, brief); `resolve`'s line and `path` (brief, the worktree
   mod); `merged --json`, read even on exit 1 (drive, the clean-worktrees
