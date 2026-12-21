@@ -3,7 +3,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -100,7 +99,7 @@ func (c *CreateCmd) Run(k *kong.Context, ctx context.Context, in io.Reader, watc
 		return err
 	}
 	if c.JSON {
-		err = json.NewEncoder(k.Stdout).Encode(result)
+		err = printJSON(k.Stdout, result)
 	} else {
 		_, err = fmt.Fprintln(k.Stdout, result.Path)
 	}
@@ -143,7 +142,7 @@ func (c *ResolveCmd) Run(k *kong.Context, ctx context.Context, r *worktree.Repo)
 		return err
 	}
 	if c.JSON {
-		return json.NewEncoder(k.Stdout).Encode(v)
+		return printJSON(k.Stdout, v)
 	}
 	_, err = fmt.Fprintln(k.Stdout, v.String())
 	return err
@@ -176,7 +175,7 @@ func (c *PathCmd) Run(k *kong.Context, ctx context.Context, r *worktree.Repo) er
 		return err
 	}
 	if c.JSON {
-		return json.NewEncoder(k.Stdout).Encode(pathJSON{dest})
+		return printJSON(k.Stdout, pathJSON{dest})
 	}
 	_, err = fmt.Fprintln(k.Stdout, dest)
 	return err

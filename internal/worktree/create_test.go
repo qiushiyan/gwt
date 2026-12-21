@@ -2,7 +2,7 @@ package worktree
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -383,7 +383,12 @@ func TestCreateChecksOutInParallelUnlessConfigured(t *testing.T) {
 			}
 			applied := map[string]bool{}
 			for line := range strings.Lines(string(data)) {
-				var e struct{ Event, Param, Scope, Value string }
+				var e struct {
+					Event string `json:"event"`
+					Param string `json:"param"`
+					Scope string `json:"scope"`
+					Value string `json:"value"`
+				}
 				if json.Unmarshal([]byte(line), &e) == nil && e.Event == "def_param" && e.Param == "checkout.workers" {
 					applied[e.Scope+"="+e.Value] = true
 				}

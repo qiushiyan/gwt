@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -88,7 +87,7 @@ func (c *RemoveCmd) Run(k *kong.Context, ctx context.Context) error {
 			fmt.Fprintf(k.Stderr, "gwt: error: %s: %s\n", x.Target, x.Error)
 		}
 		if c.JSON {
-			if err := json.NewEncoder(k.Stdout).Encode(x); err != nil {
+			if err := printJSON(k.Stdout, x); err != nil {
 				return err
 			}
 			continue

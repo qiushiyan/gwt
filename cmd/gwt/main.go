@@ -6,8 +6,10 @@ package main
 
 import (
 	"context"
-	"encoding/json"
+	"encoding/json/jsontext"
+	"encoding/json/v2"
 	"errors"
+	"io"
 	"os"
 	"os/signal"
 	"slices"
@@ -121,6 +123,18 @@ func (r *rev) Decode(ctx *kong.DecodeContext) error {
 	return nil
 }
 
+// printJSON prints v as one line, in one write once all of it has encoded.
+// Branch names, paths and Git's messages may hold bytes that are not UTF-8;
+// those print as U+FFFD.
+func printJSON(w io.Writer, v any) error {
+	line, err := json.Marshal(v, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
+	if err != nil {
+		return err
+	}
+	_, err = w.Write(append(line, '\n'))
+	return err
+}
+
 type ConfigCmd struct {
 	JSON bool `help:"Print one JSON object instead of text."`
 
@@ -173,7 +187,7 @@ func (ConfigShowCmd) Run(k *kong.Context, ctx context.Context, cli *CLI) error {
 		return err
 	}
 	if cli.Config.JSON {
-		return json.NewEncoder(k.Stdout).Encode(cfg)
+		return printJSON(k.Stdout, cfg)
 	}
 	return cfg.Show(k.Stdout)
 }

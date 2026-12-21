@@ -1,7 +1,7 @@
 package main
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"io"
 	"os"
 	"path/filepath"
@@ -33,8 +33,8 @@ func TestConfigurationReachesEveryCommand(t *testing.T) {
 	w.write(configPath, "base = \"main\"\nworktree_root = \"~/custom\"\ncopy_globs = []\n", 0o600)
 	out, errs, code := w.run("config", "show", "--json")
 	var cfg struct {
-		Base    string
-		Sources map[string]string
+		Base    string            `json:"base"`
+		Sources map[string]string `json:"sources"`
 	}
 	if err := json.Unmarshal([]byte(out), &cfg); code != 0 || err != nil || cfg.Base != "main" || cfg.Sources["base"] != configPath {
 		t.Fatalf("%d %+v %v %s", code, cfg, err, errs)
@@ -49,10 +49,10 @@ func TestConfigurationReachesEveryCommand(t *testing.T) {
 		t.Fatalf("path root: %d %q", code, out)
 	}
 	type removal struct {
-		OK              bool
-		WorktreeRemoved bool `json:"worktree_removed"`
-		BranchDeleted   bool `json:"branch_deleted"`
-		Error           string
+		OK              bool   `json:"ok"`
+		WorktreeRemoved bool   `json:"worktree_removed"`
+		BranchDeleted   bool   `json:"branch_deleted"`
+		Error           string `json:"error"`
 	}
 	var removed removal
 	out, errs, code = w.run("remove", "agent/one", "--json")
@@ -96,6 +96,22 @@ func TestInvalidArguments(t *testing.T) {
 	}
 }
 
+// Git takes any bytes in a branch name, so one that is not UTF-8 costs its
+// caller that name's spelling and not the listing.
+func TestAListingNamesABranchThatIsNotUTF8(t *testing.T) {
+	w := newWorld(t)
+	w.git(w.repo, "symbolic-ref", "HEAD", "refs/heads/caf\xe9")
+	out, errs, code := w.run("list", "--json")
+	var v struct {
+		Worktrees []struct {
+			Branch string `json:"branch"`
+		} `json:"worktrees"`
+	}
+	if err := json.Unmarshal([]byte(out), &v); code != 0 || err != nil || len(v.Worktrees) != 1 || v.Worktrees[0].Branch != "caf\uFFFD" {
+		t.Fatalf("%d %q %v %s", code, out, err, errs)
+	}
+}
+
 // Creation copies its path only for a person at a terminal, and a failed copy
 // still succeeds with the path on stdout.
 func TestClipboard(t *testing.T) {
@@ -117,7 +133,7 @@ func TestClipboard(t *testing.T) {
 			t.Fatalf("%s: %d %s", branch, code, errs)
 		}
 		want := filepath.Join(w.home, "dev", ".worktrees", "project", branch)
-		var result struct{ Path string }
+		var result pathJSON
 		if slices.Contains(flags, "--json") {
 			json.Unmarshal([]byte(out), &result)
 		} else if out == want+"\n" {

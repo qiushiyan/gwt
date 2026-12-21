@@ -24,7 +24,7 @@ type Trunk struct {
 	Commit     string `json:"commit"`           // what verdicts were measured against
 	Remote     string `json:"remote,omitempty"` // refreshed by --fetch; empty for a local trunk
 	Stale      bool   `json:"stale"`            // a remote trunk not fetched within fetch.max_age
-	Fetched    bool   `json:"fetched,omitempty"`
+	Fetched    bool   `json:"fetched,omitzero"`
 	FetchError string `json:"fetch_error,omitempty"`
 }
 

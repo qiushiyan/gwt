@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"text/tabwriter"
@@ -73,7 +72,7 @@ func (c *ListCmd) Run(k *kong.Context, ctx context.Context, r *worktree.Repo) er
 		return err
 	}
 	if c.JSON {
-		return json.NewEncoder(k.Stdout).Encode(l)
+		return printJSON(k.Stdout, l)
 	}
 	fmt.Fprintln(k.Stdout, "trunk", trunkLine(l.Trunk))
 	w := tabwriter.NewWriter(k.Stdout, 0, 0, 2, ' ', 0)
@@ -147,7 +146,7 @@ func (c *MergedCmd) Run(k *kong.Context, ctx context.Context, r *worktree.Repo) 
 		failed = failed || b.Error != ""
 	}
 	if c.JSON {
-		err = json.NewEncoder(k.Stdout).Encode(v)
+		err = printJSON(k.Stdout, v)
 	} else {
 		for _, b := range v.Branches {
 			switch {
@@ -197,7 +196,7 @@ func (c *TrunkCmd) Run(k *kong.Context, ctx context.Context, r *worktree.Repo) e
 		return err
 	}
 	if c.JSON {
-		return json.NewEncoder(k.Stdout).Encode(t)
+		return printJSON(k.Stdout, t)
 	}
 	_, err = fmt.Fprintln(k.Stdout, trunkLine(t))
 	return err
