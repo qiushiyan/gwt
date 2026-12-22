@@ -301,6 +301,16 @@ waits for a later sweep.
 Ignored files, including seeded prerequisites, go with the checkout; the
 clean-worktrees skill archives them first when they matter.
 
+**Held paths.** A process still working in a removed checkout, such as a second
+agent session sharing it, starts its hooks and commands from the old path, and
+nothing can start in a missing directory. So when `lsof` finds a process with
+its working directory in the checkout, removal leaves an empty directory there
+and says so on stderr. `<worktree_root>/.held/` records the path and the
+process ids; each later removal deletes the directories whose processes have
+all exited. An empty directory is a free slot, so `create` can use the path
+meanwhile. A session whose process runs elsewhere, such as one started with
+`codex -C <checkout>`, is not seen (`internal/worktree/held.go`).
+
 Every target's result is printed, then the command exits 1 if any failed. With
 `--json` that is one object per line per target, so an agent can tell refusal
 from partial completion, even when the repository cannot be opened.

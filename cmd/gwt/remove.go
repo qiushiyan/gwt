@@ -43,6 +43,10 @@ too. git branch <name> <ref> restores any of them as a branch. Refs older than
 recovery.keep expire on each removal. Ignored files go with the checkout, which
 moves to <worktree_root>/.trash and is deleted in the background.
 
+When a process still runs in the checkout, an empty directory stays at its path so
+that process can keep starting others; stderr names it, and a later removal deletes
+it once the process has exited. It is no worktree, and create can reuse it.
+
 Text: what was removed and any ref kept, on stdout; each failed target on stderr
 as "gwt: error: <target>: <reason>". The command exits 1 when any target failed.`
 }

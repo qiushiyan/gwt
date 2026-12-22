@@ -102,6 +102,7 @@ func (r *Repo) Remove(ctx context.Context, targets []string, o RemoveOptions) []
 	}
 	rm.memo.save()
 	sweep(rm.trash, rm.batch)
+	r.releaseHeld()
 	r.expireRecovery(ctx, time.Now())
 	return out
 }
@@ -185,7 +186,9 @@ func (m *remover) remove(ctx context.Context, res *Removal, slot int) error {
 		res.RecoveryRef = ref
 	}
 	if w != nil {
+		var held []int
 		if !w.Prunable {
+			held = holders(ctx, w.Path)
 			dest := filepath.Join(m.trash, m.batch)
 			if err := os.MkdirAll(dest, 0755); err != nil {
 				return fmt.Errorf("could not create the trash: %w", err)
@@ -196,9 +199,18 @@ func (m *remover) remove(ctx context.Context, res *Removal, slot int) error {
 		}
 		// The checkout is gone from here on: the sweep deletes the trash.
 		res.WorktreeRemoved = true
+		// The directory is gone, so this drops only the registration. Git
+		// refuses an empty directory there, so a held path is filled after it.
+		_, err := git(ctx, r.dir, "worktree", "remove", "--", w.Path)
+		if len(held) > 0 {
+			if err := r.hold(w.Path, held); err != nil {
+				fmt.Fprintf(r.stderr, "gwt: warning: %s is gone under running processes %v: %v\n", w.Path, held, err)
+			} else {
+				fmt.Fprintf(r.stderr, "gwt: left %s as an empty directory: processes %v still run there\n", w.Path, held)
+			}
+		}
 		r.removeEmptyParents(w.Path)
-		// The directory is gone, so this drops only the registration.
-		if _, err := git(ctx, r.dir, "worktree", "remove", "--", w.Path); err != nil {
+		if err != nil {
 			return fmt.Errorf("checkout moved to the trash, but its registration remains: %w; run git worktree prune", err)
 		}
 	}
